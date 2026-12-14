@@ -1,3 +1,95 @@
+# Checking the 10 tok/s target
+
+On the i7-1195G7 (15 GiB RAM), measure the default chat workload with
+Qwen4-35B-A3B UD-IQ3_XXS, native Release, one conversation, four workers
+and 32,000 context positions. The benchmark normally defaults to 4,096
+positions, so the script explicitly sets 32,000. It uses automatic threads,
+seed 2026 and a 64-token cap. Each prompt starts a fresh process. The rate
+covers the intervals after the first token. Input is Linux block input,
+including reads during loading. No cache eviction or forced warm-up.
+
+```sh
+cmake --build build --target qwen4-35b-on-cpu-bench
+python3 tests/bench_decode.py --model "$model"
+```
+
+Set `model` to the first shard as in the [original protocol](#measurement-protocol).
+For comparisons, pass `--baseline /path/to/previous-bench` to run both
+orders for each prompt and check byte equality. Use `--tokens 256` for
+a longer run. The minimum checks for slow prompts that an average can hide.
+A short run with a large context budget does not measure a full context.
+
+With automatic threads after rebuilding, the three independent 64-token
+runs measured 6.75 tok/s for code, 6.83 for the explanation and 7.14 for
+prose. Block input was 1,791, 343 and 218 MiB respectively. All missed the
+target. The runs below with more cached data also missed it.
+
+## Kernel trials
+
+The Q6_K trial used 512-bit unpacking and VNNI multiply-adds, preserving
+the eight accumulation lanes. It passed 500 randomized dot-product checks.
+The table shows individual decode rates in execution order with four workers
+set explicitly. Each group used the same prompt and seed.
+
+| Prompt | Original | Q6_K | Q6_K | Original |
+| --- | ---: | ---: | ---: | ---: |
+| C sorting function | 8.58 | 8.59 | 8.42 | 8.31 |
+| Linux page cache | 7.89 | 8.23 | 8.34 | 8.29 |
+| Railway station scene | 7.93 | 8.20 | 8.38 | 8.50 |
+
+All four replies matched byte for byte within each group. Code needed
+no block input. The first explanation and prose runs read 422 and 548 MiB
+respectively, while the other launches in those groups each read under
+16 MiB. On the final pair per prompt the changes were +0.11, +0.05 and
+−0.12 tok/s. A separate Q8_0 trial added F16C scale conversions and
+four-way loop unrolling to the Q6_K build. It produced 8.24 and 8.32 tok/s
+on code versus 8.32 for the original and 8.44 for Q6_K alone.
+
+Keep the existing kernels. Neither trial demonstrated a consistent gain
+and no run reached 10 tok/s.
+
+## Memory traffic
+
+An estimate from GGUF tensor offsets gives about 2.70 GB of weights per
+decode step. Sum the first 40 blocks and the output head, counting 8 of 256
+routed experts and excluding the two embedding tables accessed by row and
+the unused NextN block. The output matrix alone is 417 MB. At 10 tok/s this
+implies roughly 27 GB/s before context traffic. This is a working estimate,
+since CPU caches and repeated reads affect actual DRAM traffic.
+
+A separate sequential read test (four OpenMP workers, 100 passes over a
+256 MiB array, 64-byte AVX-512 integer additions, GCC -O3 -march=native)
+measured 29.72, 29.74 and 28.53 GB/s. Eight workers measured 25.23 GB/s
+once. This leaves little headroom for routing, synchronization, sampling,
+and page faults on this machine.
+
+## Speculative decoding feasibility
+
+A temporary harness replayed the same 64 prose tokens after the prompt
+and requested all logits. Batches of one, two and four measured 6.57,
+12.48 and 17.42 input tokens/s respectively, with 334, 43 and 0 MiB of
+block input per launch. These are verification costs only. Replaying a
+known answer skips sampling, draft generation and rejection, so none of
+these rates qualifies as chat throughput.
+
+A separate probe enabled the GGUF's single NextN layer and fed it the
+actual sampled tokens and target hidden states, including the prompt.
+It compared each top prediction with the next token from the unchanged
+chat sampler. The draft time excludes prompt processing.
+
+| Prompt | Top prediction matches | Draft time per step |
+| --- | ---: | ---: |
+| Prose | 30/63 | 19.38 ms |
+| Explanation | 40/63 | 18.66 ms |
+| Code | 53/63 | 18.71 ms |
+
+The probe preserved all three answers. For prose, verifying two tokens
+took about 160 ms per pair. Adding 19 ms for one prediction would require
+roughly 79% matches to average 10 tok/s even before rollback costs, assuming
+these timings and a representative match rate at draft positions. The
+observed 48% on prose falls well short. Keep single-token generation.
+These probes do not measure an integrated speculative decoder.
+
 # CPU source archive cleanup
 
 Removed non-CPU backends and dependencies for unbundled llama.cpp tools.

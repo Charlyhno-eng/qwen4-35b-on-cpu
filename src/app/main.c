@@ -134,7 +134,7 @@ static int run_lines(MiniOptions options, MiniModelPreference *preference)
 
         const MiniResources before = mini_resources();
         const MiniResult result = mini_generate(engine, question, &cancel, mini_print_output, NULL);
-        mini_report_stats(result.stats);
+        mini_report_stats(result.stats, mini_status(engine));
         if (atomic_load_explicit(&cancel, memory_order_relaxed)) {
             break;
         }

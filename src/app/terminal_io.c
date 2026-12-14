@@ -17,13 +17,14 @@ void mini_print_output(const char *bytes, size_t length, MiniStats stats, void *
     }
 }
 
-void mini_report_stats(MiniStats stats)
+void mini_report_stats(MiniStats stats, MiniEngineStatus status)
 {
     if (stats.tokens) {
         fputc('\n', stdout);
         fflush(stdout);
-        fprintf(stderr, "%d tokens | %.2f tok/s | first token %.2f s\n",
-                stats.tokens, stats.tokens_per_second, stats.first_seconds);
+        fprintf(stderr, "%d tokens | %.2f tok/s | first token %.2f s | Context %d/%d\n",
+                stats.tokens, stats.tokens_per_second, stats.first_seconds,
+                status.used_tokens, status.context);
     }
 }
 

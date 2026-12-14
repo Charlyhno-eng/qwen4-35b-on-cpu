@@ -62,6 +62,7 @@ struct MiniEngine {
     int turn_count;
     int end_count;
     int pending_answer_count;
+    int streaming_position; // Includes temporary reasoning while the output callback runs.
     int capacity;
     int position;
     int max_tokens;
@@ -312,7 +313,8 @@ MiniEngineStatus mini_status(const MiniEngine *engine)
         return (MiniEngineStatus){0};
     }
     return (MiniEngineStatus){
-        .used_tokens = engine->position + engine->pending_answer_count,
+        .used_tokens = engine->streaming_position ? engine->streaming_position :
+                       engine->position + engine->pending_answer_count,
         .context = engine->capacity,
         .threads = engine->threads,
     };
@@ -323,6 +325,7 @@ void mini_reset(MiniEngine *engine)
     llama_synchronize(engine->context);
     llama_memory_clear(llama_get_memory(engine->context), true);
     engine->position = 0;
+    engine->streaming_position = 0;
     engine->pending_answer_count = 0;
 }
 
@@ -618,6 +621,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             has_reasoning = true;
             thinking = false;
         }
+        engine->streaming_position = position + 1;
         if (thinking || token == engine->think_end) {
             output("", 0, result.stats, data);
         } else {
@@ -629,6 +633,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
         }
     }
     llama_synchronize(engine->context);
+    engine->streaming_position = 0;
     const int decoded_reply = !has_reasoning ? position - engine->position : 0;
 
     if (decoded_reply > 0) {

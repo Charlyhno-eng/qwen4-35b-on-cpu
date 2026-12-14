@@ -57,6 +57,7 @@ typedef struct {
     bool closing;
     Job job;
     MiniOptions options;
+    MiniEngine *engine; // Only accessed by the worker thread.
     const char *input;
     Text pending;
     MiniResult result;
@@ -193,6 +194,7 @@ static void stream(const char *bytes, size_t length, MiniStats stats, void *opaq
         atomic_store_explicit(&worker->cancel, true, memory_order_relaxed);
     }
     worker->result.stats = stats;
+    worker->status = mini_status(worker->engine);
     pthread_mutex_unlock(&worker->lock);
     if (stats.tokens == 1) {
         wake_display(worker->wake_fd);
@@ -202,7 +204,6 @@ static void stream(const char *bytes, size_t length, MiniStats stats, void *opaq
 static void *run_worker(void *opaque)
 {
     Worker *worker = opaque;
-    MiniEngine *engine = NULL;
     pthread_mutex_lock(&worker->lock);
     while (!worker->closing) {
         if (worker->job == NO_JOB) {
@@ -217,21 +218,21 @@ static void *run_worker(void *opaque)
         if (job == OPEN_MODEL) {
             MiniOptions options = worker->options;
             options.model_path = input;
-            mini_close(engine);
-            engine = mini_open(&options, &worker->cancel, &result.error);
-            if (engine) {
+            mini_close(worker->engine);
+            worker->engine = mini_open(&options, &worker->cancel, &result.error);
+            if (worker->engine) {
                 result.error = NULL;
             }
         } else if (job == GENERATE) {
-            result = mini_generate(engine, input, &worker->cancel, stream, worker);
+            result = mini_generate(worker->engine, input, &worker->cancel, stream, worker);
         } else if (job == RESET_CHAT) {
-            mini_reset(engine);
+            mini_reset(worker->engine);
         } else if (job == UNLOAD_MODEL) {
-            mini_close(engine);
-            engine = NULL;
+            mini_close(worker->engine);
+            worker->engine = NULL;
         }
 
-        const MiniEngineStatus status = mini_status(engine);
+        const MiniEngineStatus status = mini_status(worker->engine);
 
         pthread_mutex_lock(&worker->lock);
         if (worker->result.error) {
@@ -246,7 +247,7 @@ static void *run_worker(void *opaque)
         }
     }
     pthread_mutex_unlock(&worker->lock);
-    mini_close(engine);
+    mini_close(worker->engine);
     return NULL;
 }
 
@@ -364,13 +365,13 @@ static bool receive(Chat *chat)
     pthread_mutex_unlock(&worker->lock);
     const bool changed = result.stats.tokens != chat->stats.tokens;
     chat->stats = result.stats;
+    chat->status = status;
     if (!done) {
         return changed || received_text;
     }
 
     const Job finished = chat->job;
     chat->job = NO_JOB;
-    chat->status = status;
     if (finished == GENERATE && result.context_reset) {
         chat->turns[chat->turn_count - 1].context_reset = true;
         chat->transcript.width = 0;
@@ -922,10 +923,21 @@ static void render_chat(Chat *chat)
     attroff(A_BOLD);
 
     char metrics[160];
+    const MiniEngineStatus status = chat->status;
     if (chat->stats.tokens) {
-        snprintf(metrics, sizeof(metrics), "%.2f tok/s | TTFT %.2f s | RAM %.1f MiB | CPU %.0f%% | %d tokens",
-                 chat->stats.tokens_per_second, chat->stats.first_seconds, chat->resources.rss_mib,
-                 chat->cpu_percent, chat->stats.tokens);
+        const int length = snprintf(metrics, sizeof(metrics),
+            "%.2f tok/s | TTFT %.2f s | Context %d/%d | RAM %.1f MiB | CPU %.0f%% | %d tokens",
+            chat->stats.tokens_per_second, chat->stats.first_seconds, status.used_tokens,
+            status.context, chat->resources.rss_mib, chat->cpu_percent, chat->stats.tokens);
+        if (length >= columns) {
+            snprintf(metrics, sizeof(metrics),
+                "%.2f tok/s TTFT %.2fs Ctx %d/%d RAM %.0fMiB CPU %.0f%% %d tok",
+                chat->stats.tokens_per_second, chat->stats.first_seconds, status.used_tokens,
+                status.context, chat->resources.rss_mib, chat->cpu_percent, chat->stats.tokens);
+        }
+    } else if (chat->ready && status.context) {
+        snprintf(metrics, sizeof(metrics), "Context %d/%d | RAM %.1f MiB | CPU %.0f%%",
+                 status.used_tokens, status.context, chat->resources.rss_mib, chat->cpu_percent);
     } else {
         snprintf(metrics, sizeof(metrics), "RAM %.1f MiB | CPU %.0f%%", chat->resources.rss_mib, chat->cpu_percent);
     }

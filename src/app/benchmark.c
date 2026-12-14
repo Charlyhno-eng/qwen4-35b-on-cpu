@@ -161,7 +161,7 @@ int main(int argc, char **argv)
         const MiniResult result = grammar ?
             mini_generate_grammar(engine, questions[turn], grammar, 0, false, &cancel, output, &report) :
             mini_generate(engine, questions[turn], &cancel, output, &report);
-        mini_report_stats(result.stats);
+        mini_report_stats(result.stats, mini_status(engine));
         if (result.context_reset && turn > 0) {
             fputs("Conversation context reset.\n", stderr);
         }

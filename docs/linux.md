@@ -108,6 +108,13 @@ Set `MINI_CONTEXT` to an integer between 128 and 32,768 to change the
 conversation budget. For example, run
 `MINI_CONTEXT=16384 ./build/qwen4-35b-on-cpu`.
 
+The metrics line shows context usage in tokens, for example `Context 250/32000`
+(`Ctx` on narrower terminals). It includes the chat template, prior turns and
+current reply. During generation the counter includes temporary reasoning.
+After generation it shows the retained conversation, matching `/status`.
+Use `/new` to clear it. Redirected chat and benchmark runs print the final
+count on standard error.
+
 The terminal shows a warning when a completed reply leaves at most one
 eighth of the context free. A sufficiently large next question can also
 trigger a reset directly. A **Context reset** marker in the transcript
