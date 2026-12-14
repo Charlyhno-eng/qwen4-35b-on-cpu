@@ -52,8 +52,8 @@ On a multicore machine, 100% CPU corresponds to one fully occupied core.
 
 The chat saves the selected path in `$XDG_CONFIG_HOME/qwen4-35b-on-cpu/model-path`
 or `~/.config/qwen4-35b-on-cpu/model-path`. On later launches, the first question
-opens the saved model. Set `MINI_MODEL` to override the
-saved choice at launch.
+opens the saved model. The chat can also read a path saved by an earlier
+version. Set `MINI_MODEL` to override the saved choice at launch.
 
 ```sh
 MINI_MODEL="/path/to/model.gguf" ./build/qwen4-35b-on-cpu
