@@ -1,0 +1,8 @@
+/build*/
+
+*.[gG][gG][uU][fF]
+*.[gG][gG][uU][fF].part
+
+# XDG configuration can be placed inside a checkout.
+model-path
+model-path.*
