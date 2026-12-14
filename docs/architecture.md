@@ -11,7 +11,7 @@
 | `src/app/options.h`, `src/app/terminal_io.*` | Share chat defaults, plain streams, and resource sampling. |
 | `src/engine.c`, `src/engine.h` | Load Qwen4-35B-A3B, assemble its ChatML prompt, own the conversation state, and stream final answer tokens through a callback. |
 | `src/backend/` | Implement chat sampling and the native x86 IQ3 dot products in C. |
-| `third_party/` | Bundled CPU sources from [llama.cpp e0c4891](https://github.com/ggml-org/llama.cpp/tree/e0c4891475aa1cf0d8e6cf25dab2df468d429bff). The model factory accepts only `qwen4exp`. The model sources are `qwen4exp.cpp` and `delta-net-base.cpp`. |
+| `third_party/` | Bundled sources from [llama.cpp e0c4891](https://github.com/ggml-org/llama.cpp/tree/e0c4891475aa1cf0d8e6cf25dab2df468d429bff), including GGML CPU, optional BLAS, and the `qwen4exp.cpp` and `delta-net-base.cpp` model sources. |
 
 On supported Linux builds, the welcome executable uses kernel calls and
 blocks waiting for terminal input or a signal. It restores the terminal

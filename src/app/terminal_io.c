@@ -33,8 +33,8 @@ void mini_format_status(char *buffer, size_t size, MiniEngineStatus status)
         snprintf(buffer, size, "No model loaded.");
         return;
     }
-    snprintf(buffer, size, "Context %d/%d tokens | %d threads | KV cache %s",
-             status.used_tokens, status.context, status.threads, status.q8_cache ? "Q8_0" : "F16");
+    snprintf(buffer, size, "Context %d/%d tokens | %d threads | KV cache F16",
+             status.used_tokens, status.context, status.threads);
 }
 
 static double seconds(clockid_t clock)

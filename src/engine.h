@@ -43,7 +43,7 @@ typedef struct {
     int used_tokens;
     int context;
     int threads;
-    bool q8_cache;
+    bool q8_cache; // Retained for the native API. The Qwen4 cache uses F16.
 } MiniEngineStatus;
 
 typedef void (*MiniOutput)(const char *bytes, size_t length, MiniStats stats, void *data);
@@ -56,7 +56,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
                          MiniOutput output, void *data);
 
 // NULL grammar uses the chat sampler. GBNF with a root rule uses constrained greedy sampling.
-// Zero max_tokens uses the engine limit. full_logits selects exact whole-vocabulary scoring with GBNF.
+// Zero max_tokens uses the engine limit. full_logits is reserved for native API compatibility.
 MiniResult mini_generate_grammar(MiniEngine *engine, const char *question, const char *grammar,
                                 int max_tokens, bool full_logits, atomic_bool *cancel,
                                 MiniOutput output, void *data);

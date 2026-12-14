@@ -9,8 +9,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static char *preference_file(const char *directory)
+static char *preference_file(void)
 {
+    static const char suffix[] = "/qwen4-35b-on-cpu/model-path";
     const char *base = getenv("XDG_CONFIG_HOME");
     const char *prefix = "";
     if (!base || base[0] != '/') {
@@ -20,10 +21,10 @@ static char *preference_file(const char *directory)
     if (!base || base[0] != '/') {
         return NULL;
     }
-    const size_t size = strlen(base) + strlen(prefix) + strlen(directory) + sizeof("//model-path");
+    const size_t size = strlen(base) + strlen(prefix) + sizeof(suffix);
     char *file = malloc(size);
     if (file) {
-        snprintf(file, size, "%s%s/%s/model-path", base, prefix, directory);
+        snprintf(file, size, "%s%s%s", base, prefix, suffix);
     }
     return file;
 }
@@ -32,14 +33,9 @@ MiniModelPreference mini_model_preference(void)
 {
     MiniModelPreference preference = {
         .override = getenv("MINI_MODEL"),
-        .file = preference_file("qwen4-35b-on-cpu"),
+        .file = preference_file(),
     };
     FILE *file = preference.file ? fopen(preference.file, "r") : NULL;
-    if (!file && preference.file && errno == ENOENT) {
-        char *legacy_file = preference_file("Qwengine");
-        file = legacy_file ? fopen(legacy_file, "r") : NULL;
-        free(legacy_file);
-    }
     if (file) {
         char path[PATH_MAX];
         const size_t length = fread(path, 1, sizeof(path), file);

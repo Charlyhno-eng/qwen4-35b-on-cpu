@@ -21,7 +21,6 @@ static void usage(FILE *stream, const char *program)
             "  -g, --greedy          Select the most likely token for benchmarking\n"
             "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
             "      --grammar GBNF    Use a GBNF grammar with a root rule for each reply\n"
-            "      --full-logits     Score the whole vocabulary when using --grammar\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
             "  -h, --help            Show this help\n", program,
             DEFAULT_BENCH_CONTEXT, DEFAULT_MAX_TOKENS);
@@ -83,8 +82,7 @@ int main(int argc, char **argv)
     int turn_count = 0;
     int report_interval = 0;
     const char *grammar = NULL;
-    bool full_logits = false;
-    enum { REPORT_EVERY = 256, GRAMMAR, FULL_LOGITS };
+    enum { REPORT_EVERY = 256, GRAMMAR };
     const struct option flags[] = {
         { "model", required_argument, NULL, 'm' },
         { "threads", required_argument, NULL, 't' },
@@ -94,7 +92,6 @@ int main(int argc, char **argv)
         { "greedy", no_argument, NULL, 'g' },
         { "prompt", required_argument, NULL, 'p' },
         { "grammar", required_argument, NULL, GRAMMAR },
-        { "full-logits", no_argument, NULL, FULL_LOGITS },
         { "report-every", required_argument, NULL, REPORT_EVERY },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -123,7 +120,6 @@ int main(int argc, char **argv)
         case 'g': options.greedy = true; break;
         case 'p': questions[turn_count++] = optarg; break;
         case GRAMMAR: grammar = optarg; break;
-        case FULL_LOGITS: full_logits = true; break;
         case REPORT_EVERY:
             if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
             report_interval = (int)n;
@@ -133,10 +129,6 @@ int main(int argc, char **argv)
         }
     }
     if (optind < argc) {
-        goto invalid;
-    }
-    if (full_logits && !grammar) {
-        fputs("--full-logits requires --grammar.\n", stderr);
         goto invalid;
     }
     if (!turn_count) {
@@ -167,7 +159,7 @@ int main(int argc, char **argv)
         DecodeReport report = { .interval = report_interval, .last_token = 1 };
         MiniOutput output = report.interval ? report_output : mini_print_output;
         const MiniResult result = grammar ?
-            mini_generate_grammar(engine, questions[turn], grammar, 0, full_logits, &cancel, output, &report) :
+            mini_generate_grammar(engine, questions[turn], grammar, 0, false, &cancel, output, &report) :
             mini_generate(engine, questions[turn], &cancel, output, &report);
         mini_report_stats(result.stats);
         if (result.context_reset && turn > 0) {

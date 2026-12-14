@@ -315,7 +315,6 @@ MiniEngineStatus mini_status(const MiniEngine *engine)
         .used_tokens = engine->position + engine->pending_answer_count,
         .context = engine->capacity,
         .threads = engine->threads,
-        .q8_cache = false,
     };
 }
 
@@ -666,6 +665,7 @@ MiniResult mini_generate_grammar(MiniEngine *engine, const char *question, const
                                 int max_tokens, bool full_logits, atomic_bool *cancel,
                                 MiniOutput output, void *data)
 {
+    (void)full_logits; // Retained for the native API. Qwen4 always scores the whole vocabulary.
     if (max_tokens < 0) {
         return (MiniResult){.error = "The token limit must be nonnegative."};
     }
@@ -691,8 +691,6 @@ MiniResult mini_generate_grammar(MiniEngine *engine, const char *question, const
     if (!sampling.candidates || !sampling.tokens) {
         goto cleanup;
     }
-    (void)full_logits;
-
     // Constrain the visible reply and let the grammar decide when EOG is legal.
     for (llama_token id = 0; (size_t)id < size; ++id) {
         if (id == engine->think_start || id == engine->think_end) {

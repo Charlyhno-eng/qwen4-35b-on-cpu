@@ -13,8 +13,8 @@ Convert JSON Schema to GBNF in the client before making the call.
 
 Constrained generation greedily selects the highest-scoring allowed reply token
 among the tokens scored for that step. The grammar also governs whether generation
-can end. The Qwen4 backend scores the whole vocabulary for either value of
-`full_logits`. The chat sampling options
+can end. The Qwen4 backend always scores the whole vocabulary. The
+`full_logits` argument is reserved for API compatibility. The chat sampling options
 `greedy` and `seed` apply to unconstrained generation.
 
 Pass `0` for `max_tokens` to use the limit configured at open. A positive value can

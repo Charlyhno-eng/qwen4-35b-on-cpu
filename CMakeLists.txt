@@ -36,7 +36,7 @@ if(POLICY CMP0135)
 endif()
 FetchContent_Declare(llama_cpp
     URL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp-e0c4891-qwen4-cpu.tar.gz"
-    URL_HASH SHA256=23cf014402acd4f3c8acace38f9b6ff65ad6eadf0a94c2f61b21d80d380ad04c
+    URL_HASH SHA256=7e6e3b8ca1049645f67acf1bee188102773395c11d2347d6d8e37af8b951dac9
 )
 FetchContent_MakeAvailable(llama_cpp)
 include(cmake/QwenMapping.cmake)

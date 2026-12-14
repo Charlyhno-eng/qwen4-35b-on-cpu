@@ -1,3 +1,19 @@
+# CPU source archive cleanup
+
+Removed non-CPU backends and dependencies for unbundled llama.cpp tools.
+The compressed archive went from 6,856,854 to 1,492,199 bytes.
+
+One Release run per build used the [64-token protocol](#measurement-protocol)
+with GCC 13.3 and the OS-managed page cache. The replies matched byte for byte.
+
+| Build | Decode tok/s | First token (s) | Wall (s) | Peak RSS (GiB) | Block input (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before cleanup | 5.94 | 6.43 | 17.68 | 9.96 | 6.89 |
+| After cleanup | 8.18 | 8.14 | 17.35 | 10.07 | 0.32 |
+
+Keep the smaller archive. The runs read different amounts from disk, so this
+comparison only checks output parity and records observed timings.
+
 # Qwen4 CPU optimization 2
 
 V1 is the demand-paged build below. V2 keeps the same model, chat command,
