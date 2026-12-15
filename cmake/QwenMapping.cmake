@@ -109,3 +109,45 @@ qwen_replace("${quants}" [=[    const block_iq3_s * GGML_RESTRICT x = vx;
 #ifdef QWEN_VBMI
     *s = qwen_iq3s(nb, x, y);
 #elif defined(__AVX2__)]=])
+
+# One token uses eight independent output columns. Dispatch row tiles
+# directly from their IDs and avoid setting up 256 expert counters.
+qwen_replace("${cpu}/ggml-cpu.c" "    if (ith == 0) {\n        // initialize matrix_row_counts"
+    [=[    if (ids->ne[1] == 1 && n_ids == 8 && n_as == 256 && src1->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_K && ne01 % 128 == 0) {
+        const size_t stride = ggml_row_size(vec_dot_type, ne10);
+        const ggml_vec_dot_t dot = type_traits_cpu[type].vec_dot;
+        if (ith == 0) {
+            atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+        for (int tile = ith; tile < n_ids * (ne01 / 128);
+             tile = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed)) {
+            const int id = tile % n_ids;
+            const int expert = *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
+            const int start = tile / n_ids * 128;
+            float *out = (float *) ((char *) dst->data + id * nb1) + start;
+            if (expert == -1) {
+                memset(out, 0, 128 * sizeof(float));
+                continue;
+            }
+            assert(expert >= 0 && expert < n_as);
+            const char *weights = (const char *) src0->data + expert * nb02 + start * nb01;
+            const char *input = (const char *) params->wdata + (id % ne11) * stride;
+            for (int r = 0; r < 128; ++r) {
+                dot(ne00, out + r, 0, weights + r * nb01, 0, input, 0, 1);
+            }
+        }
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
+
+    if (ith == 0) {
+        // initialize matrix_row_counts]=])
+
+qwen_replace("${cpu}/ops.cpp" "static void ggml_compute_forward_flash_attn_ext_f16("
+    [=[#include "qwen_attention.h"
+static void ggml_compute_forward_flash_attn_ext_f16(]=])
+qwen_replace("${cpu}/ops.cpp" "    if (use_split_kv_path) {"
+    [=[    if (qwen_attention(params, dst)) return;
+    if (use_split_kv_path) {]=])

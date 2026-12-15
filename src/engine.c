@@ -7,6 +7,7 @@
 #include "backend/qwen_chat_sampler.h"
 
 #include <ggml-cpu.h>
+#include <ggml-backend.h>
 #include <llama.h>
 #include <ctype.h>
 #include <math.h>
@@ -41,7 +42,11 @@ static const char system_message[] =
     "Develop complex answers in Markdown. Keep simple answers brief. Follow the requested length. "
     "Read typos in context. Acknowledge receipt briefly when asked.<|im_end|>\n";
 
+ggml_backend_buffer_t mini_pack_weights(struct llama_model *model, bool include_q6, int threads,
+                                        bool quiet, llama_progress_callback progress, void *data);
+
 struct MiniEngine {
+    ggml_backend_buffer_t packed;
     struct llama_model *model;
     struct llama_context *context;
     struct llama_batch_ext *batch;
@@ -205,7 +210,10 @@ static bool init_chatml(MiniEngine *engine)
     return true;
 }
 
-MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error)
+enum WeightMode { ORIGINAL, PACK_Q8, PACK_Q8_Q6, AUTO_Q4 };
+
+static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
+                               const char **error, enum WeightMode mode)
 {
     MiniEngine *engine = calloc(1, sizeof(*engine));
     if (!engine) {
@@ -235,6 +243,16 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
 
     const int threads = options->threads ? options->threads : auto_threads();
     engine->threads = threads;
+    if (mode != ORIGINAL) {
+        engine->packed = mini_pack_weights(engine->model, mode != PACK_Q8, threads,
+                                           options->quiet_backend, continue_loading, cancel);
+        // Packing publishes all matrices together. Chat can safely use the
+        // original mapping on other layouts or allocation failure.
+        if (!engine->packed && (mode != AUTO_Q4 || !continue_loading(0, cancel))) {
+            *error = "Could not pack Qwen4 UD-IQ3_XXS weights.";
+            goto failed;
+        }
+    }
     struct llama_context_params context = llama_context_default_params();
     context.n_ctx = (uint32_t)options->context;
     // Larger prompt batches amortize weight reads across more prompt tokens.
@@ -285,6 +303,28 @@ failed:
     return NULL;
 }
 
+MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error)
+{
+    return open_engine(options, cancel, error, AUTO_Q4);
+}
+
+MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
+                                const char **error, const char *pack)
+{
+    enum WeightMode mode = ORIGINAL;
+    if (pack && *pack) {
+        if (!strcmp(pack, "q8")) {
+            mode = PACK_Q8;
+        } else if (!strcmp(pack, "q8+q6")) {
+            mode = PACK_Q8_Q6;
+        } else {
+            *error = "--pack-q4 must be q8 or q8+q6.";
+            return NULL;
+        }
+    }
+    return open_engine(options, cancel, error, mode);
+}
+
 void mini_close(MiniEngine *engine)
 {
     if (!engine) {
@@ -299,6 +339,7 @@ void mini_close(MiniEngine *engine)
         ggml_threadpool_free(engine->pool);
     }
     llama_model_free(engine->model);
+    if (engine->packed) ggml_backend_buffer_free(engine->packed);
     llama_backend_free();
     free(engine);
 #ifdef __GLIBC__

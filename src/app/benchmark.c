@@ -6,6 +6,7 @@
 #include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum { DEFAULT_BENCH_CONTEXT = 4096 };
 
@@ -20,6 +21,7 @@ static void usage(FILE *stream, const char *program)
             "  -s, --seed N          Seed for reproducible runs\n"
             "  -g, --greedy          Select the most likely token for benchmarking\n"
             "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
+            "      --pack-q4 MODE    Lossy in-memory weight conversion (q8 or q8+q6)\n"
             "      --grammar GBNF    Use a GBNF grammar with a root rule for each reply\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
             "  -h, --help            Show this help\n", program,
@@ -82,7 +84,8 @@ int main(int argc, char **argv)
     int turn_count = 0;
     int report_interval = 0;
     const char *grammar = NULL;
-    enum { REPORT_EVERY = 256, GRAMMAR };
+    const char *pack = NULL;
+    enum { REPORT_EVERY = 256, GRAMMAR, PACK };
     const struct option flags[] = {
         { "model", required_argument, NULL, 'm' },
         { "threads", required_argument, NULL, 't' },
@@ -91,6 +94,7 @@ int main(int argc, char **argv)
         { "seed", required_argument, NULL, 's' },
         { "greedy", no_argument, NULL, 'g' },
         { "prompt", required_argument, NULL, 'p' },
+        { "pack-q4", required_argument, NULL, PACK },
         { "grammar", required_argument, NULL, GRAMMAR },
         { "report-every", required_argument, NULL, REPORT_EVERY },
         { "help", no_argument, NULL, 'h' },
@@ -119,6 +123,10 @@ int main(int argc, char **argv)
             break;
         case 'g': options.greedy = true; break;
         case 'p': questions[turn_count++] = optarg; break;
+        case PACK:
+            if (strcmp(optarg, "q8") && strcmp(optarg, "q8+q6")) goto invalid;
+            pack = optarg;
+            break;
         case GRAMMAR: grammar = optarg; break;
         case REPORT_EVERY:
             if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
@@ -145,7 +153,7 @@ int main(int argc, char **argv)
 
     atomic_bool cancel = false;
     const char *error;
-    MiniEngine *engine = mini_open(&options, &cancel, &error);
+    MiniEngine *engine = mini_open_with_pack(&options, &cancel, &error, pack);
     if (!engine) {
         fprintf(stderr, "%s (%s)\n", error, options.model_path);
         free(questions);

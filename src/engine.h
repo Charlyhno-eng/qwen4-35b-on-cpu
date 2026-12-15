@@ -49,6 +49,9 @@ typedef struct {
 typedef void (*MiniOutput)(const char *bytes, size_t length, MiniStats stats, void *data);
 
 MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error);
+// Internal benchmark entry point. The module ABI uses mini_open.
+MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
+                                const char **error, const char *pack);
 void mini_close(MiniEngine *engine);
 MiniEngineStatus mini_status(const MiniEngine *engine);
 void mini_reset(MiniEngine *engine);

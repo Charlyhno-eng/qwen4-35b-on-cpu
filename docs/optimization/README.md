@@ -1,6 +1,6 @@
 # Checking the 10 tok/s target
 
-On the i7-1195G7 (15 GiB RAM), measure the default chat workload with
+On the i7-1195G7 (15 GiB RAM), measure the original-weight workload with
 Qwen4-35B-A3B UD-IQ3_XXS, native Release, one conversation, four workers
 and 32,000 context positions. The benchmark normally defaults to 4,096
 positions, so the script explicitly sets 32,000. It uses automatic threads,
@@ -23,6 +23,282 @@ With automatic threads after rebuilding, the three independent 64-token
 runs measured 6.75 tok/s for code, 6.83 for the explanation and 7.14 for
 prose. Block input was 1,791, 343 and 218 MiB respectively. All missed the
 target. The runs below with more cached data also missed it.
+
+## Direct dispatch of the eight selected experts
+
+During single-token decode, workers share a queue of 128-row tiles.
+The first eight tiles each start a different expert. Each tile reads
+the selected ID and writes its own F32 output rows directly. This avoids
+initializing 256 counters, grouping rows and copying through a temporary
+output array. Preserve all eight experts, their weights and the original
+dot products. Prompt batches use the existing path.
+
+The Q4 packer now requests transparent huge pages for its
+private allocation and marks the converted source pages cold on Linux.
+The kernel may ignore both hints. No cache eviction is required.
+The existing `q8+q6` conversion replaces 2,095,177,728 bytes with
+1,271,218,176 bytes in RAM. It changes replies relative to the original
+weights. Chat now applies it automatically on the supported layout.
+The benchmark keeps the original weights unless explicitly configured.
+
+On the same i7-1195G7, native Release, four workers, 32,000 positions,
+seed 2026, 96 tokens per turn, run the three script prompts in order
+followed by “Comment les abeilles communiquent-elles ?” in one process.
+Each row starts a new process. Input includes loading, in GiB.
+
+| Build | C | Linux | Prose | Bees | Input |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous Q4 q8+q6 | 7.73 | 9.15 | 9.32 | 9.59 | 4.87 |
+| Previous original weights | 7.79 | 8.07 | 7.91 | 8.10 | 2.95 |
+| Q4 with page hints | 8.27 | 9.69 | 9.89 | 10.22 | 4.78 |
+| Hints, Q4 F16C unroll, CPUs 0–3 | 8.67 | 9.34 | 9.42 | 9.50 | 3.90 |
+| Hints, Q4 paired AVX-512 blocks | 7.74 | 8.84 | 8.24 | 8.24 | 6.16 |
+| Hints, Q4 direct expert dispatch | 9.21 | 9.86 | 10.22 | 10.36 | 4.08 |
+
+The Q4 outputs matched byte for byte. The paired kernel also matched
+1,000 randomized Q4_0 × Q8_0 tests. Drop both Q4 arithmetic trials.
+Disk activity varied, and some compilation and diagnostic work overlapped
+the trials. These are exploratory measurements, not isolated effect sizes.
+
+For a longer test, concatenate the architecture, native API and Linux
+guides in that order. With the F16C prototype and no CPU pinning, asking
+about memory management after the document, then C and prose produced
+8.43, 7.87 and 8.29 tok/s at 4,583, 4,706 and 4,828 positions.
+The first answer took 147.42 seconds to start.
+
+### Short and long conversations
+
+Use the following command to measure three consecutive questions in a new
+session for each length. The document is sent once in the second session.
+Without `--session` every question starts a process and the script sends
+the document separately with each long question. Check the actual final
+context counts. The script rejects a context reset.
+
+```sh
+cat docs/architecture.md docs/native-api.md docs/linux.md > /tmp/qwen-context.md
+python3 tests/bench_decode.py --model "$model" --session \
+    --document /tmp/qwen-context.md --pack-q4 q8+q6
+```
+
+With a 64-token cap, direct dispatch and page hints, the 17,022-byte
+document took 148.66 s to first token including chat prompt processing.
+The short session read 3,170.7 MiB and the long one 8,445.5 MiB. All rates
+exclude the first token. The 32,000-position budget is not a measurement
+at 32,000 used positions.
+
+| Prompt | Short positions | Short tok/s | Long positions | Long tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| C sorting | 183 | 10.52 | 4,562 | 8.69 |
+| Linux page cache | 272 | 9.52 | 4,651 | 9.07 |
+| Station scene | 362 | 9.97 | 4,741 | 9.17 |
+
+### Reusing selected keys and values
+
+One Qwen query has 16 attention heads sharing two KV heads. A prototype
+assigned four adjacent query heads to each worker. Each worker visited the
+selected rows once for those heads, preserving the online softmax order
+and the F16 cache. Using the standard vector helpers, the short session
+above measured 9.45, 9.32 and 9.75 tok/s (5,341.8 MiB input). The long
+session measured 9.03, 9.62 and 9.76 tok/s (8,905.2 MiB input). The
+prototype gained 0.34 to 0.59 tok/s on long prompts but lost ground on
+short ones where input increased by 2,171 MiB.
+
+The AVX-512 implementation also shares each F16 to F32 conversion across
+the four heads and preserves the reduction order. It falls back to ggml
+for other shapes or more than four workers. With the same 64-token cap,
+short turns measured 9.12, 9.30 and 9.60 tok/s (5,155.4 MiB input).
+Long turns measured 9.17, 9.42 and 9.81 tok/s (8,846.6 MiB input) with
+145.28 s to the first token. The results support grouping on this CPU.
+They do not resolve a speed difference between the two grouped kernels.
+
+Build and run the numerical checks with
+`cmake --build build --target check-decode && ./build/check-decode`.
+Eight routed matrix and twelve attention comparisons matched the generic
+paths byte for byte with one to four workers. Inputs cover shared and
+per-expert vectors, repeated and missing IDs, and fully masked rows.
+
+### Comparing the existing and revised Q4 implementations
+
+Save the previous Q4-capable binary before rebuilding. To compare the
+same precision and check reply equality, use
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session \
+    --baseline /path/to/previous-bench --baseline-pack-q4 q8+q6 --pack-q4 q8+q6
+```
+
+Four launches, 64 tokens per turn. The session rate divides all timed
+token intervals by their combined duration, estimated from the rounded
+per-turn rates. Inputs include reading the original weights for conversion.
+
+| Build | C | Linux | Prose | Session tok/s | Input MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 8.81 | 8.63 | 9.08 | 8.84 | 5,971.9 |
+| Revised | 9.19 | 10.49 | 10.47 | 10.01 | 2,349.4 |
+| Revised | 10.10 | 9.34 | 9.42 | 9.61 | 2,595.9 |
+| Previous | 8.82 | 8.70 | 9.79 | 9.08 | 3,188.1 |
+
+All replies matched. Five of six adjacent comparisons improved. The
+second prose pair regressed by 3.78%. The minimum rose from 8.63 to
+9.19 tok/s. Disk reads differed substantially, so the timings include
+cache effects. Keep direct dispatch, the Linux hints and the grouped
+AVX-512 attention path. Use the full Q4 conversion by default in chat.
+
+Without Q4 conversion, the revised four-turn 96-token check measured
+7.62, 8.17, 7.91 and 8.26 tok/s with 4.62 GiB block input. Replies
+matched the previous original-weight build. No consistent speedup was
+established at original precision.
+
+### Six topics, 160 tokens each
+
+Run the revised Q4 binary on two six-turn conversations. Use the same
+document as above, four workers, seed 2026 and 32,000 positions. Keep
+the first turn in each measurement, including any page faults during
+generation. The time to first token excludes model loading and packing.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --extended \
+    --tokens 160 --document /tmp/qwen-context.md --pack-q4 q8+q6
+```
+
+| Topic | Short positions | Short tok/s | Long positions | Long tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Rain and clouds | 282 | 9.77 | 4,656 | 9.57 |
+| Harbour reunion | 475 | 10.48 | 4,849 | 10.02 |
+| C word count | 665 | 10.15 | 5,039 | 9.93 |
+| Violin and guitar | 854 | 10.31 | 5,228 | 10.12 |
+| Library scene | 1,040 | 10.22 | 5,414 | 10.13 |
+| Soup recipe | 1,225 | 10.38 | 5,599 | 10.07 |
+
+All twelve replies reached 160 tokens. For 159 intervals per turn,
+divide 1,908 by the sum of the twelve durations estimated from the
+rounded rates. That gives 10.09 tok/s overall, 10.21 short and 9.97
+long. Nine of twelve turns reached 10. First-token times were 4.86 and
+145.02 s for the two initial questions. Total block input was 6,691.6
+and 8,071.3 MiB. These sessions reached the aggregate target but do
+not establish 10 tok/s for every topic or context length.
+
+A final trial prefetched the first cache line of the key and value four
+selected rows ahead. The same six long turns measured 9.48, 9.88, 9.78,
+9.96, 10.07 and 10.00 tok/s, all below the corresponding controls despite
+lower input (7,061 MiB). Text matched exactly. Discard the prefetch.
+
+## Comparing gains across workloads
+
+Use `--warmup --baseline /path/to/previous-bench` with the script above
+for steady-state comparisons. Warm-up uses the baseline once per prompt
+and checks its output without including its rate. Keep cold-start runs
+separate. Inspect both adjacent paired changes for each prompt and the
+worst change. A positive average can hide a regression on another prompt.
+Small changes in either direction need repeated measurements.
+
+On the same machine and model, a temporary prototype split each of eight
+experts into four row ranges during decode. Workers shared a single queue
+of 32 jobs instead of scanning 256 expert slots and scheduling each expert
+separately. Four threads, 32,000 positions, seed 2026, 40 generated tokens.
+Each row shows execution order in tok/s. Output matched byte for byte
+including warm-up. Warm-up read 1,070, 914 and 225 MiB respectively.
+Measured runs each read under 2 MiB.
+
+| Prompt | Warm-up | Default | Queue | Queue | Default |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux page cache | 7.07 | 8.20 | 8.20 | 8.28 | 8.20 |
+| Railway station scene | 7.04 | 8.37 | 8.55 | 8.58 | 8.69 |
+| C sorting function | 7.97 | 8.43 | 8.58 | 8.56 | 8.41 |
+
+Worst paired change was −1.27% on prose. The minimum stayed at 8.20
+tok/s and none reached 10. Keep the existing scheduler.
+
+### Per-token CPU profile
+
+A separate instrumented build timed worker zero around graph operations
+including the following barrier where present. Fused work is attributed
+to its first node. Mean milliseconds over 38 decode intervals per prompt,
+omitting prefill and the first transition to avoid counting prompt work.
+Same settings and replies, no block input. These approximate graph timings
+omit sampling and work outside the graph.
+
+| Prompt | Output | Other Q6_K | Q8_0 | Routed experts | Other matmuls | Remaining nodes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Linux page cache | 14.51 | 21.44 | 41.75 | 22.47 | 4.87 | 11.00 |
+| Railway station scene | 14.68 | 22.19 | 42.56 | 22.43 | 4.93 | 11.14 |
+| C sorting function | 14.79 | 22.71 | 44.27 | 23.71 | 5.09 | 11.45 |
+
+A diagnostic build streamed each contiguous single-token Q8_0 matrix
+immediately before its real multiplication. Four workers read disjoint
+64-byte lines with AVX-512 integer accumulation and synchronized. This
+extra pass over 1,058,684,928 bytes per token alone took 39.20, 39.59 and
+39.02 ms respectively, over the same 38 intervals. Subsequent Q8_0
+operations took 26.32, 26.91 and 26.41 ms with some data now cached.
+The total rate dropped to 6.85, 6.75 and 6.84 tok/s. All replies matched
+and no run needed block input. Do not add a separate pre-read.
+
+The original Q8_0 operation times were only 2.55–5.25 ms above this
+streaming read reference. This comparison across builds is indicative,
+not a bound. At 8.20 tok/s, reaching 100 ms/token requires saving about
+22 ms. Prioritize reducing weight traffic or sharing reads across useful
+tokens over tuning Q8_0 arithmetic in isolation. At the observed effective
+rate, that corresponds to about 0.49 GB less traffic per token if cost
+scaled proportionally. Any approach must also pass the natural prose
+and explanation tests, including its own prediction and rollback costs.
+
+## Short thread and polling check
+
+Same machine, model, Linux page cache prompt, context and seed as above,
+with 40 generated tokens and explicit thread counts. In order, 4, 8, 4, 6
+and 4 threads gave 6.14, 2.40, 6.85, 8.38 and 8.88 tok/s. Block input fell
+from 3,941 MiB to 190, 19, under 1 and zero respectively. All replies
+matched. The six-thread run also took 3.47 s to first token versus 2.63 s
+for the last four-thread run. Cache conditions varied too much to estimate
+a precise thread effect. Keep four workers on this CPU.
+
+Using the last run as the first control, a four-thread comparison with
+zero block input gave 8.88 (default), 8.31 and 8.72 (temporary build with
+`pool.poll = 1`), then 8.14 tok/s (default). Replies matched byte for byte.
+The mean difference was just 0.005 tok/s using the displayed rates.
+Keep `pool.poll = 0` to avoid extra busy waiting. This short check covers
+one explanation only and does not establish a sustained rate.
+
+## Output projection and expert scheduling
+
+On the same 40-token explanation, four workers, 32,000 positions and
+seed 2026, temporary builds timed the 248,320-row Q6_K output projection.
+The timer covers worker zero inside the matrix operation, excluding the
+final synchronization. It approximates elapsed time because workers
+dynamically share the rows. Exclude the first token from both means.
+
+| Rows per chunk | Decode tok/s | Projection ms/token |
+| ---: | ---: | ---: |
+| 64 | 6.54 | 17.82 |
+| 1,024 | 7.55 | 15.07 |
+| 1,024 | 6.21 | 18.26 |
+| 64 | 7.44 | 15.78 |
+
+At the default chunk size this is about 12% of the decode interval.
+Even halving that time would save only 8–9 ms per token on these runs.
+Larger chunks saved 0.14 ms on average, well within run-to-run variation.
+Keep 64 rows. All four outputs matched the uninstrumented control.
+
+A second prototype assigned two of the eight selected experts to each
+worker during single-token decode, skipping shared chunk counters and
+the scan of 256 expert slots. Prompt processing stayed unchanged.
+On the 40-token explanation it scored 7.40 and 7.92 tok/s around two
+instrumented controls at 6.69 and 7.33. To check that apparent gain,
+repeat without timing the projection in either build, using 32 tokens
+per prompt and the same settings. Each row is in execution order.
+
+| Prompt | Default | Prototype | Prototype | Default |
+| --- | ---: | ---: | ---: | ---: |
+| Linux page cache | 6.99 | 6.92 | 6.77 | 7.23 |
+| Railway station scene | 5.37 | 6.49 | 7.17 | 7.67 |
+| C sorting function | 5.05 | 7.43 | 8.28 | 7.22 |
+
+All replies matched within each prompt. The first prose and code runs
+incurred 1,574 and 1,843 MiB of block input respectively, biasing a simple
+average against the default. On the final pair per prompt (under 4 MiB
+each), prototype minus default was −0.46, −0.50 and +1.06 tok/s.
+Keep the existing scheduler. The code result merits further testing,
+but there is no consistent improvement across natural replies.
 
 ## Kernel trials
 

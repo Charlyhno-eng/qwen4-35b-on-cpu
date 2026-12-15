@@ -124,6 +124,18 @@ Earlier turns remain available in the terminal scrollback.
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
 
+## Automatic in-memory weight compression
+
+The standard chat command automatically converts dense Q8_0 and Q6_K
+matrices, including the output head, to Q4_0 when loading the supported
+Qwen4-35B-A3B UD-IQ3_XXS layout. The welcome screen still defers loading
+until the first question or model selection.
+
+The conversion leaves the GGUF files and all eight routed experts intact.
+It can change replies and adds about 1.27 GB of private weight storage
+until unload. If the layout differs or the packer cannot allocate its
+buffer, chat uses the original weights. See the [measurements](optimization/README.md).
+
 ## Benchmark
 
 Use the separate benchmark with Qwen4-35B-A3B UD-IQ3_XXS and an ordinary prompt.
@@ -139,3 +151,8 @@ Pass `--prompt` multiple times to reuse the context across turns. To compare
 builds, save the baseline executable and run both binaries with identical
 arguments, alternating which one runs first. Compare the median decode rates
 and use `cmp` on the captured standard output to check for identical replies.
+
+The benchmark defaults to original weights. Pass `--pack-q4 q8+q6` to
+match chat on the supported model or `--pack-q4 q8` for Q8_0 matrices only. The conversion time printed on standard
+error precedes the first-token timer. Compare seeded text within each
+precision mode, as different precisions can produce different answers.
