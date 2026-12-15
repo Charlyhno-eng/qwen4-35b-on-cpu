@@ -39,6 +39,8 @@ extern "C" ggml_backend_buffer_t mini_pack_weights(llama_model *model, bool incl
     const size_t alignment = ggml_backend_buft_get_alignment(cpu);
     size_t size = 0, before = 0, after = 0, max_cols = 0;
     for (const auto &entry : model->tensors_by_name) {
+        // Keep the optional NextN layer in its original format.
+        if (entry.first.compare(0, 7, "blk.40.") == 0) continue;
         auto *t = entry.second;
         if (t->type != GGML_TYPE_Q8_0 && !(include_q6 && t->type == GGML_TYPE_Q6_K)) continue;
         if (!ggml_is_matrix(t) || !ggml_is_contiguous(t) || t->view_src || !t->data) continue;

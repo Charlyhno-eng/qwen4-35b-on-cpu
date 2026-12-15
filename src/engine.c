@@ -49,6 +49,9 @@ struct MiniEngine {
     ggml_backend_buffer_t packed;
     struct llama_model *model;
     struct llama_context *context;
+    struct llama_context *draft;
+    bool report_draft;
+    struct llama_batch_ext *draft_batch;
     struct llama_batch_ext *batch;
     const struct llama_vocab *vocab;
     struct llama_sampler *sampler;
@@ -213,8 +216,14 @@ static bool init_chatml(MiniEngine *engine)
 enum WeightMode { ORIGINAL, PACK_Q8, PACK_Q8_Q6, AUTO_Q4 };
 
 static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
-                               const char **error, enum WeightMode mode)
+                               const char **error, enum WeightMode mode, bool mtp)
 {
+#ifndef MINI_VERIFY_FOUR
+    if (mtp) {
+        *error = "NextN verification requires a build with -DMINI_VERIFY_FOUR=ON.";
+        return NULL;
+    }
+#endif
     MiniEngine *engine = calloc(1, sizeof(*engine));
     if (!engine) {
         *error = "Insufficient memory to start.";
@@ -224,6 +233,7 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
     llama_log_set(log_error, options->quiet_backend ? NULL : stderr);
     llama_backend_init();
     struct llama_model_params model = llama_model_default_params();
+    model.load_mtp = mtp;
     model.n_gpu_layers = 0;
     model.load_mode = LLAMA_LOAD_MODE_MMAP;
     model.use_extra_bufts = false;
@@ -235,6 +245,8 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
         goto failed;
     }
 
+    // Chat can also open GGUFs that omit the optional draft layer.
+    if (mode == AUTO_Q4 && llama_model_n_layer_nextn(engine->model) != 1) mtp = false;
     engine->vocab = llama_model_get_vocab(engine->model);
     *error = "A Qwen4-35B-A3B GGUF with a compatible chat template is required.";
     if (!init_chatml(engine)) {
@@ -263,6 +275,11 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
     context.kv_unified = true;
     context.n_outputs_max_per_seq = 1;
     context.n_outputs_max = context.n_seq_max;
+    if (mtp) {
+        context.n_rs_seq = 1;
+        context.n_outputs_max_per_seq = 2;
+        context.n_outputs_max = 4;
+    }
     context.no_perf = true;
     context.n_threads = threads;
     context.n_threads_batch = threads;
@@ -282,6 +299,23 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
         goto failed;
     }
     llama_attach_threadpool(engine->context, engine->pool, NULL);
+
+    if (mtp) {
+        *error = "Could not initialize NextN verification.";
+        if (llama_model_n_layer_nextn(engine->model) != 1 || llama_n_rs_seq(engine->context) < 1) goto failed;
+        llama_set_embeddings_nextn(engine->context, true, false);
+        context.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        context.n_seq_max = 1;
+        context.n_rs_seq = 0;
+        context.ctx_other = engine->context;
+        engine->draft = llama_init_from_model(engine->model, context);
+        if (!engine->draft) goto failed;
+        llama_attach_threadpool(engine->draft, engine->pool, NULL);
+        engine->report_draft = mode != AUTO_Q4;
+        engine->draft_batch = llama_batch_ext_init(engine->draft);
+        if (!engine->draft_batch) goto failed;
+        *error = "Insufficient memory to start.";
+    }
 
     // The backend can round its allocation up. Keep the requested user budget.
     engine->capacity = options->context;
@@ -305,11 +339,17 @@ failed:
 
 MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error)
 {
-    return open_engine(options, cancel, error, AUTO_Q4);
+#ifdef MINI_VERIFY_FOUR
+    const char *setting = getenv("MINI_MTP");
+    const bool mtp = !setting || !*setting || !strcmp(setting, "1");
+#else
+    const bool mtp = false;
+#endif
+    return open_engine(options, cancel, error, AUTO_Q4, mtp);
 }
 
 MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
-                                const char **error, const char *pack)
+                                const char **error, const char *pack, bool mtp)
 {
     enum WeightMode mode = ORIGINAL;
     if (pack && *pack) {
@@ -322,7 +362,7 @@ MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
             return NULL;
         }
     }
-    return open_engine(options, cancel, error, mode);
+    return open_engine(options, cancel, error, mode, mtp);
 }
 
 void mini_close(MiniEngine *engine)
@@ -333,6 +373,8 @@ void mini_close(MiniEngine *engine)
     free(engine->answer);
     free(engine->prompt);
     llama_sampler_free(engine->sampler);
+    llama_batch_ext_free(engine->draft_batch);
+    llama_free(engine->draft);
     llama_batch_ext_free(engine->batch);
     llama_free(engine->context);
     if (engine->pool) {
@@ -379,11 +421,37 @@ static bool decode(MiniEngine *engine, llama_token *tokens, int count,
         const llama_pos pos = position + i;
         const int idx = llama_batch_ext_add_token(batch, sequence, tokens[i]);
         if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
-            !llama_batch_ext_set_output_logits(batch, idx, last_logits && i == count - 1)) {
+            !llama_batch_ext_set_output_logits(batch, idx, last_logits && (i == count - 1 ||
+                (engine->draft && sequence == GENERATION_SEQUENCE)))) {
             return false;
         }
     }
     return llama_process(engine->context, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+}
+
+// Feed token i+1 with the residual of token i. Only the last row needs logits.
+static bool draft_step(MiniEngine *engine, struct llama_context *source, int row,
+                       const llama_token *tokens, int count, int position, llama_token *prediction)
+{
+    struct llama_batch_ext *batch = engine->draft_batch;
+    llama_batch_ext_clear(batch);
+    for (int i = 0; i < count; ++i) {
+        const llama_pos pos = position + i;
+        const int idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        struct llama_embd state = {llama_get_embeddings_nextn_ith(source, row + i), 1,
+                                   (size_t)llama_model_n_embd_out(engine->model)};
+        if (idx < 0 || !state.data || !llama_batch_ext_set_embd_state(batch, idx, state) ||
+            !llama_batch_ext_set_pos(batch, idx, &pos) ||
+            !llama_batch_ext_set_output_logits(batch, idx, prediction && i == count - 1)) return false;
+    }
+    if (llama_process(engine->draft, LLAMA_PROCESS_TYPE_DECODE, batch)) return false;
+    if (prediction) {
+        const float *scores = llama_get_logits_ith(engine->draft, -1);
+        if (!scores) return false;
+        const int n = llama_vocab_n_tokens(engine->vocab);
+        *prediction = mini_draft_pick(engine->sampler, scores, n < MINI_DRAFT_VOCAB ? n : MINI_DRAFT_VOCAB, 1.5f);
+    }
+    return true;
 }
 
 enum PrefillStatus { PREFILL_OK, PREFILL_STOPPED, PREFILL_FAILED };
@@ -400,6 +468,9 @@ static void remember(MiniEngine *engine, const llama_token *tokens, int count)
 static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int count,
                                  atomic_bool *cancel)
 {
+    // Draft only from this turn's verified states. The target retains the
+    // complete conversation, including any previous interrupted answer.
+    if (engine->draft) llama_memory_clear(llama_get_memory(engine->draft), false);
     const int batch_limit = (int)llama_n_ubatch(engine->context);
     for (int offset = 0; offset < count;) {
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
@@ -411,6 +482,10 @@ static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int co
         if (!decode(engine, tokens + offset, batch_size, CHAT_SEQUENCE, engine->position, logits)) {
             return PREFILL_FAILED;
         }
+        // Shift across prefill chunks too. The first sampled token completes the final pair.
+        const int pairs = batch_size - (int)logits;
+        if (engine->draft && pairs && !draft_step(engine, engine->context, 0, tokens + offset + 1,
+                                                  pairs, offset, NULL)) return PREFILL_FAILED;
         remember(engine, tokens + offset, batch_size);
         offset += batch_size;
     }
@@ -603,6 +678,11 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     }
     const int think_budget = limit / 2 < THINK_LIMIT ? limit / 2 : THINK_LIMIT;
 
+    // One confirmed input, one proposal, and space for the next sampled token.
+    // Only the target sampler advances the answer and its penalty history.
+    llama_token window[3];
+    int width = 0, used = 0, accepted = 0, rounds = 0;
+    int last_row = (prompt_count - 1) % (int)llama_n_ubatch(engine->context);
     double first_token = 0.0;
     result.status = MINI_LIMIT;
     while (result.stats.tokens < limit) {
@@ -610,9 +690,26 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             result.status = MINI_STOPPED;
             break;
         }
+        int row = -1;
         if (input != LLAMA_TOKEN_NULL) {
-            if (!decode(engine, &input, 1, GENERATION_SEQUENCE, position, true)) {
-                goto decoding_failed;
+            if (engine->draft && !sampling && used == width && limit - result.stats.tokens >= 2 && !has_reasoning) {
+                // A rejected proposal never enters the draft cache. Feed the
+                // accepted prefix and the target correction in one call.
+                if (used) window[used] = input;
+                const int count = used ? used : 1;
+                if (!draft_step(engine, engine->context, used ? 0 : last_row,
+                                used ? window + 1 : &input, count,
+                                position - previous_position - count, &window[1])) goto decoding_failed;
+                window[0] = input;
+                width = window[1] == LLAMA_TOKEN_NULL ? 1 : 2;
+                if (!decode(engine, window, width, GENERATION_SEQUENCE, position, true)) goto decoding_failed;
+                used = 0;
+                if (width == 2) ++rounds;
+            }
+            if (used < width) {
+                row = used++;
+            } else {
+                if (!decode(engine, &input, 1, GENERATION_SEQUENCE, position, true)) goto decoding_failed;
             }
             ++position;
         }
@@ -633,7 +730,15 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             continue;
         }
         const llama_token token = sampling ? sample_grammar(engine, sampling) :
-            mini_chat_sampler_sample(engine->sampler, engine->context, -1);
+            mini_chat_sampler_sample(engine->sampler, engine->context, row);
+        if (used < width) {
+            if (token == window[used] && token != engine->think_start && !llama_vocab_is_eog(engine->vocab, token)) {
+                ++accepted;
+            } else {
+                if (!llama_memory_seq_rm(memory, GENERATION_SEQUENCE, position, -1)) goto decoding_failed;
+                width = used;
+            }
+        }
         if (sampling) {
             if (token == LLAMA_TOKEN_NULL) {
                 result.error = "No token satisfies the grammar.";
@@ -675,6 +780,9 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     }
     llama_synchronize(engine->context);
     engine->streaming_position = 0;
+    if (used < width && !llama_memory_seq_rm(memory, GENERATION_SEQUENCE, position, -1))
+        goto decoding_failed;
+    if (engine->report_draft) fprintf(stderr, "MTP: %d/%d proposals accepted\n", accepted, rounds);
     const int decoded_reply = !has_reasoning ? position - engine->position : 0;
 
     if (decoded_reply > 0) {

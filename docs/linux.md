@@ -136,6 +136,26 @@ It can change replies and adds about 1.27 GB of private weight storage
 until unload. If the layout differs or the packer cannot allocate its
 buffer, chat uses the original weights. See the [measurements](optimization/README.md).
 
+## NextN verification
+
+Chat uses speculative decoding by default on the
+two-shard Qwen4-35B-A3B UD-IQ3_XXS. The existing model supplies the
+draft layer. The full target model checks each proposal. When the two highest
+draft logits differ by less than 1.5 after applying the chat history
+penalty, the engine processes only the
+confirmed token and updates the draft on the next step. This uses
+extra memory after loading and can slow down prompts where few
+proposals match. The paired Q4 kernel requires AVX-512 VNNI and DQ.
+
+```sh
+./build/qwen4-35b-on-cpu
+```
+
+Set `MINI_MTP=0` to use ordinary decoding. Add `--mtp` to the benchmark
+in this build to enable verification for unconstrained answers.
+See [CPU measurements](optimization/README.md) for timings and the
+effect of draft acceptance.
+
 ## Benchmark
 
 Use the separate benchmark with Qwen4-35B-A3B UD-IQ3_XXS and an ordinary prompt.

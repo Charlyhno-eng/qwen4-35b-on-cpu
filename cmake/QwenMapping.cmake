@@ -24,6 +24,19 @@ qwen_replace(llama-mmap.cpp
 # CPU kernels and cache management in the pinned ggml source.
 set(cpu "../ggml/src/ggml-cpu")
 target_include_directories(ggml-cpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/backend")
+
+# Small verification batches need the same accumulation order as decode.
+# Keep the normal prompt kernels when disabled and for larger batches.
+option(MINI_VERIFY_FOUR "Use decode dot products for batches of up to four positions" ON)
+qwen_replace("${cpu}/llamafile/sgemm.cpp" "    // only enable sgemm for prompt processing"
+    [=[#ifdef MINI_VERIFY_FOUR
+    if (n <= 4) return false;
+#endif
+    // only enable sgemm for prompt processing]=])
+if(MINI_VERIFY_FOUR)
+    set_property(SOURCE "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-cpu/llamafile/sgemm.cpp"
+        TARGET_DIRECTORY ggml-cpu APPEND PROPERTY COMPILE_DEFINITIONS MINI_VERIFY_FOUR)
+endif()
 qwen_replace("../ggml/src/ggml-backend.cpp" "#include <assert.h>"
     [=[#ifdef __linux__
 #include <sys/mman.h>
@@ -113,7 +126,7 @@ qwen_replace("${quants}" [=[    const block_iq3_s * GGML_RESTRICT x = vx;
 # One token uses eight independent output columns. Dispatch row tiles
 # directly from their IDs and avoid setting up 256 expert counters.
 qwen_replace("${cpu}/ggml-cpu.c" "    if (ith == 0) {\n        // initialize matrix_row_counts"
-    [=[    if (ids->ne[1] == 1 && n_ids == 8 && n_as == 256 && src1->type == GGML_TYPE_F32 &&
+    [=[    if ((ids->ne[1] == 1 || ids->ne[1] == 2) && n_ids == 8 && n_as == 256 && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_K && ne01 % 128 == 0) {
         const size_t stride = ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t dot = type_traits_cpu[type].vec_dot;
@@ -121,19 +134,21 @@ qwen_replace("${cpu}/ggml-cpu.c" "    if (ith == 0) {\n        // initialize mat
             atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
         }
         ggml_barrier(params->threadpool);
-        for (int tile = ith; tile < n_ids * (ne01 / 128);
+        for (int tile = ith; tile < ids->ne[1] * n_ids * (ne01 / 128);
              tile = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed)) {
-            const int id = tile % n_ids;
-            const int expert = *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
-            const int start = tile / n_ids * 128;
-            float *out = (float *) ((char *) dst->data + id * nb1) + start;
+            const int slot = tile % (n_ids * ids->ne[1]);
+            const int id = slot % n_ids;
+            const int token = slot / n_ids;
+            const int expert = *(const int32_t *) ((const char *) ids->data + token * ids->nb[1] + id * ids->nb[0]);
+            const int start = tile / (n_ids * ids->ne[1]) * 128;
+            float *out = (float *) ((char *) dst->data + token * nb2 + id * nb1) + start;
             if (expert == -1) {
                 memset(out, 0, 128 * sizeof(float));
                 continue;
             }
             assert(expert >= 0 && expert < n_as);
             const char *weights = (const char *) src0->data + expert * nb02 + start * nb01;
-            const char *input = (const char *) params->wdata + (id % ne11) * stride;
+            const char *input = (const char *) params->wdata + (token * ne11 + id % ne11) * stride;
             for (int r = 0; r < 128; ++r) {
                 dot(ne00, out + r, 0, weights + r * nb01, 0, input, 0, 1);
             }
@@ -151,3 +166,70 @@ static void ggml_compute_forward_flash_attn_ext_f16(]=])
 qwen_replace("${cpu}/ops.cpp" "    if (use_split_kv_path) {"
     [=[    if (qwen_attention(params, dst)) return;
     if (use_split_kv_path) {]=])
+
+qwen_replace("${cpu}/ops.cpp" [=[    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i0     = ir % n_embd;
+        const int64_t idst   = (ir / n_embd) % hc;]=]
+    [=[    // With identity mixing, traverse one contiguous stream at a time.
+    // Hoist the stream index and gate load out of the embedding loop.
+    if (!comb && x->type == GGML_TYPE_F32 &&
+            nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
+        for (int64_t start = ir0; start < ir1;) {
+            const int64_t stream = start / n_embd;
+            const int64_t token = stream / hc;
+            const int64_t lane = stream % hc;
+            const float * input = (const float *) ((const char *) x->data + token * nbx1);
+            const int64_t end = MIN(ir1, (stream + 1) * n_embd);
+            const float gate = *(const float *) ((const char *) post->data + lane * nbp0 + token * nbp1);
+            const float * skip = (const float *) ((const char *) residual->data + lane * nbr1 + token * nbr2);
+            float * out = (float *) ((char *) dst->data + lane * nbd1 + token * nbd2);
+            // Round the product before addition, as in the general path.
+            // A single expression can contract to FMA and change the logits.
+            const int64_t lo = start - stream * n_embd;
+            const int64_t hi = end - stream * n_embd;
+            for (int64_t i = lo; i < hi; ++i) out[i] = input[i] * gate;
+            for (int64_t i = lo; i < hi; ++i) out[i] += skip[i];
+            start = end;
+        }
+        return;
+    }
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i0     = ir % n_embd;
+        const int64_t idst   = (ir / n_embd) % hc;]=])
+
+if(MINI_VERIFY_FOUR)
+    set_property(SOURCE "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-cpu/ggml-cpu.c"
+        TARGET_DIRECTORY ggml-cpu APPEND PROPERTY COMPILE_DEFINITIONS MINI_VERIFY_FOUR)
+endif()
+qwen_replace("${cpu}/ggml-cpu.c" "// apply the scale of a (src[2]) carried by ggml_mul_mat_ext"
+    [=[#include "qwen_pair.h"
+// apply the scale of a (src[2]) carried by ggml_mul_mat_ext]=])
+qwen_replace("${cpu}/ggml-cpu.c" "    const int64_t nr1 = ne1 * ne2 * ne3;"
+    [=[    const int64_t nr1 = ne1 * ne2 * ne3;
+#ifdef MINI_PAIR_Q4
+    if (!params->use_ref && nr1 == 2 && ne1 == 2 && src0->type == GGML_TYPE_Q4_0 &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne00 <= MINI_PAIR_BLOCKS * QK4_0) {
+        mini_pair_q4(params, dst);
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif]=])
+
+# Limit only the NextN projection. Keep the public logits row stride intact.
+set(mini_draft_vocab 32768)
+set(draft_projection [=[    cur = head_mix.cur;
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    const int64_t vocab = model.output->ne[1];
+    const int64_t count = std::min<int64_t>(vocab, @mini_draft_vocab@);
+    ggml_tensor * head = ggml_view_2d(ctx0, model.output, model.output->ne[0], count, model.output->nb[1], 0);
+    cur = build_lora_mm(head, cur);
+    if (count < vocab) cur = ggml_pad(ctx0, cur, int(vocab - count), 0, 0, 0);]=])
+string(CONFIGURE "${draft_projection}" draft_projection @ONLY)
+qwen_replace("models/qwen4exp.cpp" [=[    cur = head_mix.cur;
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    cur = build_lora_mm(model.output, cur);]=] "${draft_projection}")

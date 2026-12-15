@@ -168,3 +168,23 @@ llama_token mini_chat_sampler_sample(struct llama_sampler *chain, struct llama_c
     llama_sampler_accept(chain, token);
     return token;
 }
+
+llama_token mini_draft_pick(struct llama_sampler *chain, const float *scores, int count, float margin)
+{
+    // Read the current penalty history without advancing the target RNG.
+    llama_token_data candidates[HEAP_SIZE];
+    if (llama_sampler_chain_n(chain) == STEP_COUNT && shortlist_logits(chain, scores, count, candidates)) {
+        return candidates[1].logit - candidates[2].logit >= margin ? candidates[1].id : LLAMA_TOKEN_NULL;
+    }
+    int best = 0;
+    float runner_up = -INFINITY;
+    for (int i = 1; i < count; ++i) {
+        if (scores[i] > scores[best]) {
+            runner_up = scores[best];
+            best = i;
+        } else if (scores[i] > runner_up) {
+            runner_up = scores[i];
+        }
+    }
+    return scores[best] - runner_up >= margin ? best : LLAMA_TOKEN_NULL;
+}

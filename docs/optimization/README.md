@@ -1,3 +1,370 @@
+# French fiction on CPU
+
+Compare the previous chat default (margin 0.5) with history-aware
+proposals, margin 1.5, direct routing for two tokens and contiguous
+residual updates. All measurements use the local Qwen4-35B-A3B
+UD-IQ3_XXS, i7-1195G7, 15 GiB usable RAM, Release, automatic four
+workers unless specified, seed 2026, 32,000 positions and the existing
+chat packing. Use the previous executable as the baseline.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --prose --tokens 96 \
+  --pack-q4 q8+q6 --mtp --baseline "$previous" --baseline-pack-q4 q8+q6 --baseline-mtp
+```
+
+All three turns share conversation history. Each process starts over.
+The prompts cover a walk in Lyon, a railway station and a Breton port.
+The script checks hashes across all four sessions, including whitespace.
+Rates exclude the first token. The session rate uses 285 decode intervals
+divided by their total duration.
+
+## Exploration
+
+| Variant | Lyon | Station | Port | Session tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 9.20 | 9.21 | 10.15 | 9.50 |
+| Serial | 10.41 | 10.76 | 9.71 | 10.28 |
+| Draft with target penalties | 9.73 | 9.15 | 10.70 | 9.82 |
+| Penalties and 98,304 draft rows | 9.86 | 9.51 | 8.91 | 9.41 |
+| Penalties and direct two-token expert tiles | 10.50 | 9.77 | 10.63 | 10.29 |
+| Tiles with margin 2.5 | 9.82 | 10.73 | 9.87 | 10.12 |
+| Tiles and contiguous residual updates | 10.97 | 10.11 | 11.04 | 10.69 |
+| Same with 131,072 draft rows and margin 1.6 | 10.77 | 9.66 | 10.89 | 10.41 |
+| Same with 32,768 rows and four-row paired dot loop | 10.29 | 9.83 | 10.63 | 10.24 |
+| Contiguous updates, 32,768 rows, margin 1.5 | 11.12 | 10.53 | 11.37 | 11.00 |
+| Also pair identical expert IDs | 10.92 | 10.35 | 11.38 | 10.86 |
+
+Some compiles overlapped these exploratory trials. File reads varied from
+tens of MiB to several GiB. Keep the 32,768-row head, 128-row expert
+tiles and the original paired Q4 kernel. At margin 1.5 the three turns
+accepted 22/41, 15/33 and 18/28 proposals. The previous mode accepted
+23/61, 19/59 and 24/50. Skipping uncertain proposals reduces the work
+spent evaluating a second position. The target still sees every expert
+selected by its router and samples from the same full vocabulary.
+
+Temporary timers around the draft and target calls on the station
+answer gave 4.52 ms per draft step, 102.81 ms per one-position target
+call and 133.47 ms per two-position call. With six workers they gave
+4.45, 94.33 and 126.56 ms. The latter run reached 11.39, 10.58 and
+11.32 tok/s. Keep four automatic workers. The six-worker result was
+close to the untimed four-worker runs and the timed four-worker run
+overlapped compilation. These timers omit sampling and a possible
+last unpaired input. At six workers, even the 46 one-position and 33
+two-position calls alone total 8.51 seconds, above the 7.31 seconds
+available for 95 intervals at 13 tok/s.
+
+The numerical tests compare one and two tokens against generic expert
+dispatch with shared and per-expert activations, repeated, missing and
+overlapping IDs, and one to four workers. The residual test checks each
+element against a separately rounded scalar product and sum.
+
+## Controlled comparison
+
+No compilation during these four consecutive sessions. All twelve
+answers matched the corresponding text byte for byte.
+
+| Order | Lyon | Station | Port | Session tok/s | Input MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 9.41 | 8.97 | 10.22 | 9.51 | 5005.4 |
+| Current | 10.87 | 10.23 | 11.15 | 10.74 | 424.4 |
+| Current | 11.18 | 10.53 | 11.24 | 10.97 | 280.4 |
+| Previous | 10.30 | 9.86 | 10.45 | 10.20 | 27.9 |
+
+The overall rate rose from 9.84 to 10.85 tok/s (+10.3%). The first
+baseline read much more from disk. In reverse order the previous build
+read less and the new build still gained 6.8% to 8.5% by topic.
+No measured turn reached 13 tok/s. Results apply to these prompts
+and seed. The test does not establish a universal quality guarantee.
+
+A final trial used 12,288 vocabulary rows and four experts only for
+the draft. Initially the graph tried to aggregate eight expert outputs
+and failed a tensor view bounds check. Limiting the aggregation to the
+actual draft count fixed the trial. It gave 11.10, 10.68 and 10.89
+tok/s with matching text. Discard this change as it showed no clear
+benefit over eight draft experts. Keep all eight on both paths.
+
+## Can a different threshold close the gap?
+
+A temporary diagnostic always decoded one target position while
+recording the draft margin and agreement for every eligible input
+(94 per answer). All transcripts matched. For each threshold from
+0 to 9.99 in steps of 0.01, walk the trace, skipping the next input
+after a successful pair. Approximate each draft step by 4.4 ms, each
+single target by 94 ms and each pair by 124 ms from the six-worker
+timers. Add the final single input if needed. This approximation
+omits sampling and assumes that batching does not change predictions.
+
+The best simulated threshold gave 11.22 tok/s. Even selecting only
+correct non-overlapping proposals with hindsight gave 12.55 tok/s
+(28, 23 and 27 accepted). Neither number is a measured rate or a
+limit for different kernels. A live run at margin 1.25 reached
+11.39, 10.27 and 11.22 against 11.21, 10.25 and 11.05 at 1.5.
+It accepted 24 proposals on Lyon versus 25 estimated and read about
+a third as much from disk. Keep 1.5 given the small difference and
+the risk of tuning to these particular texts. Removing the margin
+entirely gave 10.20, 10.27 and 10.76.
+
+Repeating the single-position trace with the full draft vocabulary
+raised the count available with hindsight from 78 to 87 pairs.
+At margin 1.5 the predicted counts rose from 55 to 60. The extra
+projection work is required on all draft steps, including rejected
+ones. Keep the smaller projection. Both traces used the full target
+vocabulary.
+
+# Filtering uncertain NextN proposals
+
+Same hardware, model, packing, context, workers and seed as below. Run
+the benchmark with `-n 96` and three consecutive prompts in one process.
+
+* Raconte une promenade sous la pluie à Lyon.
+* Explique en français comment fonctionne le cache de pages de Linux.
+* Écris une fonction C qui inverse une liste chaînée.
+
+Run unfiltered verification, serial, margin 1.5 and margin 0.5, then
+reverse the order. Each process starts with a fresh conversation.
+Rates are harmonic means of the reported decode rates because all
+answers have 95 timed intervals. All eight transcripts matched byte
+for byte. The previous default was slower than serial on prose in
+both passes. Overall it tied serial.
+
+| Mode | Lyon | Linux | C | Overall tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Serial | 9.95 | 10.10 | 10.19 | 10.08 |
+| Previous default | 8.97 | 10.33 | 11.18 | 10.08 |
+| Margin 0.5 | 9.05 | 10.60 | 11.85 | 10.37 |
+| Margin 1.5 | 9.28 | 10.19 | 12.08 | 10.39 |
+
+Cross-check with the C sorting prompt in tests/bench_decode.py, 64
+tokens, three prompts with --reset-between in each process. The
+previous build ran at 10.39, 14.01 and 13.98 tok/s. Margin 1.5 gave
+11.60, 13.80 and 13.66. Margin 0.5 gave 13.91, 14.21 and 14.21.
+All three transcripts matched. Run order and file caching can affect
+the first answer especially. Two passes cannot establish small gains.
+
+Keep margin 0.5 because it improved the observed aggregate for each
+topic versus the previous default and preserved warm sorting speed.
+For a smaller gap between the top two draft logits, process only the
+confirmed input. Advance the draft cache on the next step as after
+a rejected proposal. Target weights, sampling and penalties stay
+unchanged. Prose still trailed serial and no universal speedup follows.
+
+# Two-position CPU verification on Qwen4-35B-A3B
+
+## Reproduction
+
+Use Qwen4-35B-A3B UD-IQ3_XXS, native Release, four automatic workers,
+32,000 context positions, seed 2026 and the existing chat conversion of
+Q8_0 and Q6_K matrices. The machine is an i7-1195G7 with 15 GiB usable
+RAM. Decode throughput counts intervals after the first token. A fresh
+process starts each independent answer. Linux manages the page cache.
+
+```sh
+cmake -S . -B build -DMINI_VERIFY_FOUR=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4 --target qwen4-35b-on-cpu qwen4-35b-on-cpu-bench check-decode
+./build/check-decode
+model=/path/to/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+bench=build/qwen4-35b-on-cpu-bench
+python3 tests/bench_decode.py --model "$model" --mtp --tokens 64 \
+  --pack-q4 q8+q6 --baseline "$bench" --baseline-pack-q4 q8+q6
+```
+
+Add `--session` for conversation reuse, or `--warmup` for a checked
+initial run before the comparison. The script runs both orders and
+checks the entire standard output within each packing mode. Interactive and redirected chat enable verification by default.
+The benchmark still requires `--mtp` for the same verification path.
+
+## Source review and mechanism
+
+[alexfrih/qwen4-cpu](https://github.com/alexfrih/qwen4-cpu#architecture--the-11-csimd-patches)
+describes draft vocabulary reduction, fewer draft experts, local
+quantization and vectorized DeltaNet. Its VPS numbers use different
+weights and a different CPU. Its target vocabulary filtering and
+expert skipping can change replies. [llama-modchip](https://github.com/synchopate/llama-modchip)
+also explores reducing draft head traffic. [Qwen4LocalOnCPU](https://github.com/MrTarantoga/Qwen4LocalOnCPU)
+packages an existing CPU runtime. None of their reported rates are
+used as a baseline here.
+
+Keep all target logits and experts. Block 40 proposes one token from
+the first 32,768 vocabulary entries. The draft projection uses a view
+of the packed head and pads back to the public logits stride. Only
+the draft argmax ignores the padding. Each half of a 512-bit register
+computes one token against the same Q4 weight row. The integer bias
+subtracts eight times the Q8 activation sum in each lane. Preserve the
+eight-lane serial reduction within each half. The ordinary CPU path
+remains available without AVX-512 VNNI.
+
+Only seeded target draws reach the user. On rejection remove the
+unconfirmed target position. On the next call the draft receives only
+confirmed token and residual pairs. Reset the draft cache between
+turns and retain the target conversation. This also handles a stopped
+answer without retaining speculative history. One rollback slot
+suffices. The dot tests compare 2,048 and 8,192 columns, partial row
+tiles and batches of one through four positions against serial results.
+
+## Experiments
+
+With a 33-token cap on the C prompt, a temporary 32,768-entry draft
+head with ordinary verification reached 10.81, 9.25 and 9.11 tok/s
+for one, two and three proposals respectively. Serial controls ran at
+10.32 and 10.90. One proposal with the paired kernel and one rollback
+slot reached 13.52 tok/s with 14 of 18 proposals accepted. All output
+hashes matched.
+
+The following separate 64-token runs used temporary graph timers
+in the paired build. Each row matched the corresponding serial answer
+byte for byte. The larger draft head had 98,304 entries.
+
+| Prompt | Serial tok/s | Paired tok/s | Accepted | Larger head tok/s | Accepted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C sorting | 11.24 | 13.67 | 29/33 | untested | — |
+| Linux page cache | 9.59 | 10.35 | 23/40 | 11.68 | 26/37 |
+| Railway station | 9.67 | 10.63 | 21/41 | 10.44 | 21/41 |
+
+Retain the smaller head. The larger one helped only one of the two
+French answers. A register-based DeltaNet update took 3.24 ms per
+token and local Q8 quantization with static row assignment yielded
+10.17 tok/s on code. Neither established an improvement. Restricting
+the process to CPUs 0–3 gave 10.76 and 10.69 tok/s with four workers
+against 8.36 and 9.54 with three on 24-token turns. Keep automatic
+worker placement.
+
+Applying the target repetition penalty to the draft ranking changed
+acceptance to 29/33, 24/39 and 22/40 respectively. Those separate
+launches ran at 9.83, 9.83 and 9.25 tok/s with 1.5–2.5 GiB of input.
+The variation in reads prevents attributing the rates to the penalty.
+Keep the simpler draft argmax.
+
+## Integrated build
+
+The three-turn session ran code, explanation and prose, 64 tokens
+each, with separate processes in both orders. Hashes matched across
+all four sessions. Input includes loading.
+
+| Mode | C | Linux | Prose | Session tok/s | Input MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial | 8.67 | 9.86 | 10.48 | 9.61 | 2795 |
+| Paired | 10.97 | 9.84 | 8.84 | 9.81 | 3643 |
+| Paired | 11.05 | 9.30 | 9.29 | 9.81 | 4095 |
+| Serial | 9.50 | 9.94 | 10.30 | 9.90 | 4314 |
+
+Direct distribution of expert tiles for both positions measured
+10.56, 9.61 and 9.66 tok/s on independent answers against 11.05,
+9.37 and 9.33 with the existing scheduler. Page reads varied widely.
+Discard the change. On independent launches of the C prompt, a paired
+warm-up measured 10.31, then serial, paired, paired and serial measured
+9.34, 13.25, 13.52 and 10.91 tok/s. The last two processes read under
+1 MiB each. Peak RSS for that pair was 12.56 and 11.95 GiB respectively.
+
+### Keeping the model open
+
+For each topic open one process per mode and issue the same question
+three times with `--reset-between`. This clears conversation state
+before the second and third answers, so every prefill and generation
+starts from scratch. No prior output supplies draft tokens. Reproduce
+the code trial with the command below and repeat without `--mtp`.
+
+```sh
+p='Écris une fonction C qui trie un tableau puis explique son coût.'
+"$bench" --model "$model" --context 32000 --seed 2026 --max-tokens 64 \
+  --pack-q4 q8+q6 --mtp --reset-between --prompt "$p" --prompt "$p" --prompt "$p"
+```
+
+| Prompt | Serial runs (tok/s) | Paired runs (tok/s) | Median change |
+| --- | --- | --- | ---: |
+| C sorting | 10.82, 10.57, 10.85 | 13.88, 13.69, 13.94 | +28.3% |
+| Linux page cache | 9.04, 10.77, 11.05 | 10.42, 11.89, 11.86 | +10.1% |
+| Railway station | 9.67, 10.54, 11.02 | 10.94, 11.41, 11.39 | +8.1% |
+
+All 18 outputs matched their independent serial references byte for
+byte. The paired C runs accepted 29 of 33 proposals each. Median first
+token latency after loading rose from 3.27 to 3.59 seconds for C.
+The model remained open across three answers per mode, and serial
+ran first for each topic. Page residency can affect both medians.
+
+Chat now uses verification by default, with `MINI_MTP=0` as an
+opt-out. This changes the launch default only. The code workload repeatedly exceeded 13
+tok/s with cached weights. The French prose and explanation did not.
+The shared conversation also showed regressions, especially on prose.
+These checks cover the sampled answers at the same packing and seed.
+They do not guarantee identical text for every input or equivalence
+to the original unconverted tensors.
+
+# Checking 13 tok/s with the existing chat weights
+
+On the i7-1195G7, 15 GiB RAM, native Release with MINI_VERIFY_FOUR,
+Qwen4-35B-A3B UD-IQ3_XXS, four automatic workers, 32,000 context,
+seed 2026, keep the same Q4 conversion as chat on both sides. The
+script reports the slowest turn against 13 tok/s by default. Use
+`--target 10` to reproduce the older threshold. Rates come from the
+benchmark's two-decimal display.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --tokens 32 \
+  --baseline /path/to/previous-bench --baseline-pack-q4 q8+q6 \
+  --pack-q4 q8+q6 --target 13
+```
+
+## Decode cost
+
+Temporary worker-zero timers included the graph barrier. On the last
+60 decode steps of the 64-token C prompt, a control took 55.62 ms for
+Q4 matrices, 21.87 ms for routed experts, 5.06 ms for other matrix
+products and 11.04 ms elsewhere in the graph. The corresponding matrix
+footprints were 1,271,218,176, 443,023,360 and 152,371,200 bytes per
+step, counting eight of 256 experts. These are logical bytes, not DRAM
+counters.
+
+A separate pass read the matrices immediately before each operation
+with four workers summing disjoint 64-byte chunks using AVX-512,
+following the actual expert IDs. Reading alone averaged 49.09 ms for
+dense matrices and 15.77 ms for experts. At 13 tok/s the total budget
+is 76.92 ms. Subtracting these reads and the control's remaining graph
+work leaves about 1 ms for everything else, including sampling. This is
+a bandwidth diagnostic, not a hard limit. Computation can overlap reads
+and the extra pass affects cache residency.
+
+Discard a four-row Q4 kernel with precomputed Q8 corrections. With
+32 tokens per turn on code, explanation and prose, the two session
+rates were 9.54 and 9.94 against 9.37 and 10.69 tok/s. All replies
+matched. A two-block AVX-512 variant took 59.21 ms for Q4 versus
+55.62 ms for the control. Larger chunks, expert prefetch and lighter
+barriers together took 9.37 tok/s on code versus controls of 9.08
+and 10.54. Fusing DeltaNet row updates increased that operation from
+3.03 to 3.32 ms. Drop those trials. The 64-token outputs matched across
+all these runs.
+
+## Residual streams
+
+For a single token and identity mixing, traverse each contiguous F32
+stream separately. Load its gate once and avoid integer divisions per
+element. The first prototype took 0.12 ms per step for HC_POST versus
+1.44 ms with the same DeltaNet prototype. It allowed FMA contraction.
+Although the code reply matched, a randomized comparison found rounding
+differences. Store the products before adding the residuals. The new
+`check-decode` test compares all output bytes with the general two-token
+operation using uneven worker splits.
+
+| Run | Code | Explanation | Prose | Session tok/s | Input MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 11.32 | 8.95 | 8.55 | 9.46 | 1540.4 |
+| Separate operations | 10.74 | 10.68 | 10.51 | 10.64 | 1438.5 |
+| Separate operations | 11.01 | 10.84 | 10.96 | 10.94 | 103.9 |
+| Reference | 10.75 | 10.90 | 10.92 | 10.86 | 0.1 |
+
+All session stdout hashes matched. The first pair differed in I/O and
+speed across turns. In the warmer pair session throughput rose 0.7%,
+within likely run-to-run variation. None of the six optimized turns
+reached 13 tok/s. The best session would need another 14.5 ms saved per
+token. The comparison covers short responses with the existing chat
+packing and does not establish equivalence to the unpacked GGUF.
+
+Keep the two-pass implementation for its measured local saving.
+On the 64-token code profile, HC_POST averaged 0.144 ms against
+1.465 ms before, with identical output. The overall instrumented
+rate was 9.57 tok/s versus 10.54 in the earlier control. Expert time
+varied from 21.87 to 34.00 ms, exceeding the saving. Remove the timers
+and the experimental kernels from the build.
+
 # Checking the 10 tok/s target
 
 On the i7-1195G7 (15 GiB RAM), measure the original-weight workload with
@@ -23,6 +390,178 @@ With automatic threads after rebuilding, the three independent 64-token
 runs measured 6.75 tok/s for code, 6.83 for the explanation and 7.14 for
 prose. Block input was 1,791, 343 and 218 MiB respectively. All missed the
 target. The runs below with more cached data also missed it.
+
+## Earlier four-position NextN prototype
+
+The original benchmark implementation of `--mtp` used three recursive
+greedy proposals from the full output head and verified four positions
+in one target call. It supported one prompt without a grammar. The
+current implementation above uses one proposal and supports consecutive
+turns. The following measurements refer to the earlier implementation.
+
+On the i7-1195G7 with 15 GiB RAM, native Release, four automatic workers,
+Qwen4-35B-A3B UD-IQ3_XXS, the first MTP run measured 4.58 tok/s with
+10.01 s to first token. Removing `--mtp` gave 6.05 tok/s and 8.30 s.
+A repeat with MTP gave 3.56 tok/s and 5.28 s to first token. All three
+outputs matched byte for byte. Eleven speculative rounds accepted 18 of 33
+proposals, delivering 29 tokens plus three serial tail tokens after the
+initial draw. This is 2.64 useful tokens per round. Cache conditions
+were uncontrolled and a small rebuild overlapped the control. Keep
+the prototype experimental. This short code sample provides no general
+quality guarantee or evidence of a speedup.
+
+## Four-position verification and sampling parity
+
+Use `MINI_VERIFY_FOUR` for experiments comparing four positions in
+one forward pass against serial decode. This build setting bypasses
+llamafile SGEMM for up to four columns, including short prompt batches.
+Only the benchmark flag above enables drafting.
+Leave it off for normal builds. The regression test compares F32 router
+and Q4_0 projection matrices for batches of two, three and four against
+the same columns evaluated separately.
+
+```sh
+cmake -S . -B build-verify -DCMAKE_BUILD_TYPE=Release -DMINI_VERIFY_FOUR=ON
+cmake --build build-verify --target check-decode qwen4-35b-on-cpu-bench
+./build-verify/check-decode
+```
+
+A temporary end-to-end harness used the same i7, model and Q4 packing
+as below with four workers, context 32,000 and seed 2026. Ask the standard
+C, Linux and prose questions in sequence. Request three recurrent rollback
+positions and up to four output rows per sequence. For each 49-token
+answer, save the first draw's sampler state and the 48 subsequent
+full-vocabulary score vectors from normal decode. Restore the prompt and
+clone the saved sampler before each replay. Feed the recorded prefix
+at every step and draw in order with the chat sampler.
+
+1. Replay one input at a time to control for prompt restoration.
+2. Replay four inputs at a time, requesting logits at all four positions.
+3. Corrupt the first, second or third proposed token in rotation, keeping
+   the first input fixed. Stop sampling each batch at the correction,
+   remove the unused suffix with `llama_memory_seq_rm` and resume at the
+   corrected token. Compare all retained scores to the clean batch pass.
+
+With default kernels, serial replay was identical. Four-position logits
+differed at all 144 positions. Draws differed at 0/48 positions for C,
+0/48 for Linux and 6/48 for prose. These are replay counts, not six
+independent errors or a measure of prose quality. The restored prefixes
+follow the reference text even after a different draw. A first-token
+trace showed a difference in the first layer's F32 expert routing logits.
+Using the decode dot products restored that layer and the output scores.
+
+With the option enabled, all 144 full score vectors matched serial
+decode byte for byte and all 144 draws matched. Across 69 injected
+rejections, the retained scores and draws still matched at all 144
+positions. Serial text also matched the unmodified benchmark. This
+covers three short answers on this build and CPU. Longer contexts,
+and other instruction sets remain untested in this replay.
+
+| Replay | Calls | Mean ms per call | Checked positions/s |
+| --- | ---: | ---: | ---: |
+| Serial | 144 | 94.90 | 10.54 |
+| Four positions | 36 | 273.38 | 14.63 |
+
+Times include decode and synchronization, excluding sampler and
+comparison work. The initial prototype averaged 261.19 ms per clean
+batch. The faster historical four-input test below used different
+kernels and no recurrent rollback. At 273.38 ms, even perfect proposals
+leave only 59.95 ms per round for drafting, sampling and other work to
+reach 12 generated tokens/s. With free proposals a round would still
+need to emit more than 3.28 tokens on average. Keep verification opt-in
+until a real draft implementation demonstrates an end-to-end gain.
+
+## Checking 12 tok/s with the chat conversion
+
+On the i7-1195G7, 15 GiB RAM, Qwen4-35B-A3B UD-IQ3_XXS, native Release,
+four automatic workers, seed 2026, 32,000 positions and Q4 packing of
+Q8_0 and Q6_K matrices, test one conversation per process.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --extended \
+  --pack-q4 q8+q6 --tokens 96
+```
+
+A temporary AVX-512 VNNI kernel computed four Q4_0 rows at once for
+single-column matrix products. For each block it computed the eight
+integer corrections for the Q4 zero point once from the Q8_0 input,
+then used them as the starting accumulators for four unsigned-nibble
+dot products. This retained the original floating-point reduction order.
+
+Each turn reached 96 tokens. Session throughput covers the 570 gaps
+after the first tokens. Input includes loading. Discard an earlier
+reference run that overlapped another process. A small diagnostic
+program was compiled during the prototype run.
+
+| Kernel | Weather | Harbour | C | Music | Library | Soup | Session | Input MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Four rows | 9.15 | 9.39 | 8.71 | 9.59 | 9.80 | 9.80 | 9.39 | 5315 |
+| Default | 9.79 | 9.93 | 10.23 | 10.50 | 10.54 | 10.34 | 10.21 | 4771 |
+
+The stdout hashes matched. The prototype was slower on every turn in
+this pair. Disk input differed, so the 8% gap is descriptive. Discard
+the kernel. The control averaged 97.9 ms per decode interval. Exceeding
+12 tok/s would require less than 83.33 ms, saving over 14.6 ms per token.
+
+### Verification with Q4 packing
+
+A temporary benchmark first generated each answer normally, recording
+the input token IDs. After restoring the prompt from the chat sequence
+before each pass, replay the same 48 inputs in batches of one, two and
+four, in that order. Request logits for every position and synchronize
+before timing the next batch. This measures the cost of checking known
+tokens. It excludes draft generation, sampling and rejection handling.
+Later passes may benefit from cached data.
+
+Use the standard C, Linux and prose prompts in one process with a
+49-token limit and the same model, packing, context, workers and seed.
+The table reports milliseconds per batch.
+
+| Prompt | One | Two | Four |
+| --- | ---: | ---: | ---: |
+| C | 95.06 | 143.59 | 204.22 |
+| Linux | 95.12 | 143.01 | 203.56 |
+| Prose | 91.64 | 142.75 | 207.74 |
+
+With one draft per round and acceptance probability p, the expected
+output is 1 + p tokens per round. At 143 ms for verification alone,
+12 tok/s requires p above 71.6%. At an illustrative 19 ms per draft
+from the [earlier probe](#speculative-decoding-feasibility), it requires
+over 94.4% before rollback. That draft timing and the earlier acceptance
+rates came from a different weight configuration. With four inputs and
+205 ms per verification, even free drafts require over 2.46 useful tokens
+per round. Keep single-token decoding pending evidence of sufficiently
+cheap and accurate drafts under Q4 packing.
+
+## CPU engines, worker count and cache hints
+
+The [engine comparison and reproduction steps](qwen4-cpu-engines.md)
+cover llama.cpp, ik_llama.cpp and llama-modchip. The benchmark script
+now accepts independent worker counts for both builds.
+
+On the i7-1195G7 with 15 GiB RAM, native Release, Qwen4-35B-A3B
+UD-IQ3_XXS and chat packing (`q8+q6`), each process answered the three
+standard prompts in one conversation. Context budget 32,000, seed 2026,
+64 tokens per answer. Session tok/s covers 189 decode intervals and
+excludes first tokens. Input includes loading. Rows are in execution
+order. Compilation overlapped warm-up and part of the first control.
+
+| Workers and kernel | Code | Linux | Prose | Session | Input MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 warm-up | 8.04 | 8.81 | 8.97 | 8.59 | 7025 |
+| 4 default | 7.97 | 10.21 | 10.57 | 9.43 | 5686 |
+| 6 default | 10.27 | 10.22 | 9.48 | 9.98 | 2463 |
+| 6 default | 9.08 | 9.44 | 10.68 | 9.69 | 3168 |
+| 4 default | 10.25 | 10.53 | 9.23 | 9.97 | 2377 |
+| 4 Q4 prefetch | 8.64 | 8.64 | 9.06 | 8.78 | 2172 |
+| 4 Q4 prefetch | 9.23 | 9.46 | 9.12 | 9.27 | 1226 |
+| 4 default | 9.10 | 9.20 | 10.04 | 9.43 | 2929 |
+
+All eight stdout hashes matched. Six workers gained 0.55 tok/s on
+the first pair and lost 0.28 on the reverse pair. Disk input varied
+substantially. Keep four workers. The last four rows share the final
+thread control as the opening control for the cache trial. Non-temporal
+Q4 prefetch lost 1.19 and 0.16 tok/s despite lower input. Discard it.
 
 ## Direct dispatch of the eight selected experts
 

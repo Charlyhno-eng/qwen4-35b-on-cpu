@@ -22,6 +22,8 @@ static void usage(FILE *stream, const char *program)
             "  -g, --greedy          Select the most likely token for benchmarking\n"
             "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
             "      --pack-q4 MODE    Lossy in-memory weight conversion (q8 or q8+q6)\n"
+            "      --mtp             Verify one NextN proposal per round\n"
+            "      --reset-between   Clear conversation state between prompts\n"
             "      --grammar GBNF    Use a GBNF grammar with a root rule for each reply\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
             "  -h, --help            Show this help\n", program,
@@ -85,7 +87,8 @@ int main(int argc, char **argv)
     int report_interval = 0;
     const char *grammar = NULL;
     const char *pack = NULL;
-    enum { REPORT_EVERY = 256, GRAMMAR, PACK };
+    bool mtp = false, reset_between = false;
+    enum { REPORT_EVERY = 256, GRAMMAR, PACK, MTP, RESET_BETWEEN };
     const struct option flags[] = {
         { "model", required_argument, NULL, 'm' },
         { "threads", required_argument, NULL, 't' },
@@ -95,6 +98,8 @@ int main(int argc, char **argv)
         { "greedy", no_argument, NULL, 'g' },
         { "prompt", required_argument, NULL, 'p' },
         { "pack-q4", required_argument, NULL, PACK },
+        { "mtp", no_argument, NULL, MTP },
+        { "reset-between", no_argument, NULL, RESET_BETWEEN },
         { "grammar", required_argument, NULL, GRAMMAR },
         { "report-every", required_argument, NULL, REPORT_EVERY },
         { "help", no_argument, NULL, 'h' },
@@ -127,6 +132,8 @@ int main(int argc, char **argv)
             if (strcmp(optarg, "q8") && strcmp(optarg, "q8+q6")) goto invalid;
             pack = optarg;
             break;
+        case MTP: mtp = true; break;
+        case RESET_BETWEEN: reset_between = true; break;
         case GRAMMAR: grammar = optarg; break;
         case REPORT_EVERY:
             if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
@@ -136,6 +143,7 @@ int main(int argc, char **argv)
         default: goto invalid;
         }
     }
+    if (mtp && grammar) goto invalid;
     if (optind < argc) {
         goto invalid;
     }
@@ -153,7 +161,7 @@ int main(int argc, char **argv)
 
     atomic_bool cancel = false;
     const char *error;
-    MiniEngine *engine = mini_open_with_pack(&options, &cancel, &error, pack);
+    MiniEngine *engine = mini_open_with_pack(&options, &cancel, &error, pack, mtp);
     if (!engine) {
         fprintf(stderr, "%s (%s)\n", error, options.model_path);
         free(questions);
@@ -161,6 +169,7 @@ int main(int argc, char **argv)
     }
     int status = 0;
     for (int turn = 0; turn < turn_count; ++turn) {
+        if (turn && reset_between) mini_reset(engine);
         if (turn_count > 1) {
             fprintf(stderr, "Turn %d/%d\n", turn + 1, turn_count);
         }

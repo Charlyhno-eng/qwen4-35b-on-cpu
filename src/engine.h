@@ -51,7 +51,7 @@ typedef void (*MiniOutput)(const char *bytes, size_t length, MiniStats stats, vo
 MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error);
 // Internal benchmark entry point. The module ABI uses mini_open.
 MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
-                                const char **error, const char *pack);
+                                const char **error, const char *pack, bool mtp);
 void mini_close(MiniEngine *engine);
 MiniEngineStatus mini_status(const MiniEngine *engine);
 void mini_reset(MiniEngine *engine);
