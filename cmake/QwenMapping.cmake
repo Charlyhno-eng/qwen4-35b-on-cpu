@@ -123,42 +123,22 @@ qwen_replace("${quants}" [=[    const block_iq3_s * GGML_RESTRICT x = vx;
     *s = qwen_iq3s(nb, x, y);
 #elif defined(__AVX2__)]=])
 
-# One token uses eight independent output columns. Dispatch row tiles
-# directly from their IDs and avoid setting up 256 expert counters.
-qwen_replace("${cpu}/ggml-cpu.c" "    if (ith == 0) {\n        // initialize matrix_row_counts"
-    [=[    if ((ids->ne[1] == 1 || ids->ne[1] == 2) && n_ids == 8 && n_as == 256 && src1->type == GGML_TYPE_F32 &&
-            dst->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_K && ne01 % 128 == 0) {
-        const size_t stride = ggml_row_size(vec_dot_type, ne10);
-        const ggml_vec_dot_t dot = type_traits_cpu[type].vec_dot;
-        if (ith == 0) {
-            atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
-        }
-        ggml_barrier(params->threadpool);
-        for (int tile = ith; tile < ids->ne[1] * n_ids * (ne01 / 128);
-             tile = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed)) {
-            const int slot = tile % (n_ids * ids->ne[1]);
-            const int id = slot % n_ids;
-            const int token = slot / n_ids;
-            const int expert = *(const int32_t *) ((const char *) ids->data + token * ids->nb[1] + id * ids->nb[0]);
-            const int start = tile / (n_ids * ids->ne[1]) * 128;
-            float *out = (float *) ((char *) dst->data + token * nb2 + id * nb1) + start;
-            if (expert == -1) {
-                memset(out, 0, 128 * sizeof(float));
-                continue;
-            }
-            assert(expert >= 0 && expert < n_as);
-            const char *weights = (const char *) src0->data + expert * nb02 + start * nb01;
-            const char *input = (const char *) params->wdata + (token * ne11 + id % ne11) * stride;
-            for (int r = 0; r < 128; ++r) {
-                dot(ne00, out + r, 0, weights + r * nb01, 0, input, 0, 1);
-            }
-        }
-        ggml_compute_forward_mul_mat_id_scale(params, dst);
-        return;
-    }
-
-    if (ith == 0) {
-        // initialize matrix_row_counts]=])
+# Replace the previous inline expert scheduler in existing build trees.
+set(dispatch_anchor "    if (ith == 0) {\n        // initialize matrix_row_counts")
+file(READ "${llama_cpp_SOURCE_DIR}/src/${cpu}/ggml-cpu.c" cpu_source)
+string(FIND "${cpu_source}" "    if ((ids->ne[1] == 1 || ids->ne[1] == 2) && n_ids == 8 && n_as == 256" dispatch_start)
+if(dispatch_start GREATER_EQUAL 0)
+    string(FIND "${cpu_source}" "${dispatch_anchor}" dispatch_end)
+    if(dispatch_end LESS_EQUAL dispatch_start)
+        message(FATAL_ERROR "Unexpected ggml expert scheduler")
+    endif()
+    math(EXPR dispatch_size "${dispatch_end} - ${dispatch_start}")
+    string(SUBSTRING "${cpu_source}" ${dispatch_start} ${dispatch_size} old_dispatch)
+    qwen_replace("${cpu}/ggml-cpu.c" "${old_dispatch}" "#include \"qwen_experts.inc\"\n")
+else()
+    qwen_replace("${cpu}/ggml-cpu.c" "${dispatch_anchor}" "#include \"qwen_experts.inc\"\n${dispatch_anchor}")
+endif()
+unset(cpu_source)
 
 qwen_replace("${cpu}/ops.cpp" "static void ggml_compute_forward_flash_attn_ext_f16("
     [=[#include "qwen_attention.h"
@@ -216,6 +196,10 @@ qwen_replace("${cpu}/ggml-cpu.c" "    const int64_t nr1 = ne1 * ne2 * ne3;"
     }
 #endif]=])
 
+qwen_replace("${cpu}/ggml-cpu.c" "    const int64_t nr1 = ne1 * ne2 * ne3;"
+    [=[#include "qwen_router.inc"
+    const int64_t nr1 = ne1 * ne2 * ne3;]=])
+
 # Limit only the NextN projection. Keep the public logits row stride intact.
 set(mini_draft_vocab 32768)
 set(draft_projection [=[    cur = head_mix.cur;
@@ -233,3 +217,46 @@ qwen_replace("models/qwen4exp.cpp" [=[    cur = head_mix.cur;
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur);]=] "${draft_projection}")
+
+qwen_replace("${cpu}/ops.cpp" "static void ggml_compute_forward_gated_delta_net_one_chunk("
+    [=[#include "qwen_delta.h"
+static void ggml_compute_forward_gated_delta_net_one_chunk(]=])
+qwen_replace("${cpu}/ops.cpp" "        memcpy(s_out, s_in, S_v * S_v * sizeof(float));"
+    [=[#ifdef MINI_DELTA_128
+        if (!params->use_ref && S_v == 128 && !kda && K == 1 && n_tokens <= 2 && n_pend <= 2) {
+            mini_delta_step steps[4];
+            const int replay = src_pk ? ((const int32_t *)src_n_rep->data)[iv3] : 0;
+            GGML_ASSERT(replay >= 0 && replay <= n_pend);
+            auto at = [](const ggml_tensor *x, int64_t head, int64_t t, int64_t seq) {
+                return (const float *)((const char *)x->data + seq*x->nb[3] + t*x->nb[2] + head*x->nb[1]);
+            };
+            for (int t = 0; t < replay; ++t) {
+                steps[t] = {at(src_pk, ik1, t, iv3), at(src_pv, iv1, t, iv3), nullptr,
+                            expf(*at(src_pgb, iv1, t, iv3)), *at(src_pgb, iv1, n_pend + t, iv3)};
+            }
+            for (int t = 0; t < n_tokens; ++t) {
+                steps[replay+t] = {at(src_k, ik1, t, ik3), at(src_v, iv1, t, iv3), at(src_q, iq1, t, iq3),
+                                   expf(*at(src_g, iv1, t, iv3)), *at(src_beta, iv1, t, iv3)};
+            }
+            mini_delta_rows(steps, replay, replay + n_tokens, s_in,
+                            state_out_base + (iv3 * H + iv1) * S_v * S_v, keep ? replay : replay + n_tokens,
+                            attn_out_base + (iv3 * n_tokens * H + iv1) * S_v, H * S_v, scale);
+            continue;
+        }
+#endif
+        memcpy(s_out, s_in, S_v * S_v * sizeof(float));]=])
+
+qwen_replace("${quants}" [=[    const block_iq4_xs * GGML_RESTRICT x = vx;
+    const block_q8_K   * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+#if defined __AVX2__]=]
+    [=[    const block_iq4_xs * GGML_RESTRICT x = vx;
+    const block_q8_K   * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+#ifdef QWEN_VBMI
+    *s = qwen_iq4xs(nb, x, y);
+#elif defined __AVX2__]=])

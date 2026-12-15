@@ -6,6 +6,7 @@ import math
 import re
 import resource
 import subprocess
+import time
 from pathlib import Path
 
 PROMPTS = {
@@ -43,7 +44,9 @@ def run(binary, model, questions, tokens, pack=None, threads=None, mtp=False):
     if pack:
         command.extend(["--pack-q4", pack])
     before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock
+    start = time.monotonic()
     result = subprocess.run(command, capture_output=True)
+    wall = time.monotonic() - start
     reads = resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock - before
     report = result.stderr.decode(errors="replace")
     stats = re.findall(r"(\d+) tokens \| ([\d.]+) tok/s \| first token ([\d.]+) s \| Context (\d+/\d+)", report)
@@ -61,12 +64,12 @@ def run(binary, model, questions, tokens, pack=None, threads=None, mtp=False):
             print(f"  {topic:16} {accepted}/{attempted} proposals accepted")
         print(f"  {topic:16} {count} tokens  {rate} tok/s  first {first} s  Context {context}", flush=True)
         rates[topic] = float(rate)
+    # Only the gaps after each first token contribute to decode throughput.
+    gaps = sum(int(count) - 1 for count, *_ in stats)
+    seconds = sum((int(count) - 1) / float(rate) for count, rate, *_ in stats)
     if len(rates) > 1:
-        # Only the gaps after each first token contribute to decode throughput.
-        gaps = sum(int(count) - 1 for count, *_ in stats)
-        seconds = sum((int(count) - 1) / float(rate) for count, rate, *_ in stats)
         print(f"  session ~{gaps / seconds:.2f} tok/s, minimum {min(rates.values()):.2f}", flush=True)
-    return rates, hashlib.sha256(result.stdout).digest()
+    return rates, hashlib.sha256(result.stdout).digest(), (gaps, seconds, gaps + len(stats), wall)
 
 
 def main():
@@ -135,17 +138,19 @@ def main():
     if args.baseline:
         order += order[::-1]
     rates = {name: [] for name in builds}
+    totals = {name: [] for name in builds}
     deltas = {}
     for topic, questions in groups.items():
         outputs = {}
 
         def measure(name):
             mode = modes[name]
-            measured, digest = run(builds[name], args.model, questions, args.tokens, mode, threads[name],
-                                   mtp=verification[name])
+            measured, digest, timing = run(
+                builds[name], args.model, questions, args.tokens, mode, threads[name], mtp=verification[name]
+            )
             if outputs.setdefault(mode, digest) != digest:
                 raise SystemExit(f"Seeded replies differ for {topic} in {mode or 'original'} mode")
-            return measured
+            return measured, timing
 
         if args.warmup:
             print(f"{topic:12} {'warmup':9}", end=" ", flush=True)
@@ -156,7 +161,8 @@ def main():
         trials = {name: [] for name in builds}
         for name in order:
             print(f"{topic:12} {name:9}", end=" ", flush=True)
-            result = measure(name)
+            result, timing = measure(name)
+            totals[name].append(timing)
             trials[name].append(result)
             rates[name].extend(result.values())
         if len(set(outputs.values())) > 1:
@@ -167,6 +173,9 @@ def main():
                 deltas[key] = [100 * (new[key] / old[key] - 1) for new, old in
                                zip(trials["current"], trials["baseline"])]
     for name, values in rates.items():
+        gaps, seconds, tokens, wall = map(sum, zip(*totals[name]))
+        print(f"{name} overall decode ~{gaps / seconds:.2f} tok/s ({gaps} intervals), "
+              f"including startup, prompts and shutdown {tokens / wall:.2f} tok/s ({tokens} tokens)")
         hits = sum(rate >= args.target for rate in values)
         minimum = min(values)
         excess_ms = max(0.0, 1000 / minimum - 1000 / args.target)

@@ -1,3 +1,382 @@
+# Confidence of NextN proposals
+
+Use the compact router build below with Qwen4-35B-A3B UD-IQ3_XXS,
+i7-1195G7, 15 GiB, native Release, chat packing, 32,000 positions
+and seed 2026. Compare in both orders. Start with four automatic
+workers. Only verified tokens contribute to the rate.
+
+## Cost of uncertain proposals
+
+A temporary executable recorded the top 50 draft scores after
+penalties and the sampled target token. It always processed one
+target position at a time to include inputs normally skipped after
+a match. Two conversations, three standard and six extended prompts,
+64 tokens per answer, yielded 558 eligible positions. Of these,
+122 of 130 predictions with margin at least 6 were correct,
+versus 13 of 39 with margin in [1.5, 2).
+
+Walk each answer in order. Skip the following position when a
+prediction matches, including the final unpaired input in the
+cost when needed. For a rough comparison use 101 ms for single
+steps and 130 ms for pairs, including draft time, based on the
+earlier timing ranges. These estimates assume independent costs
+and identical draft predictions with paired execution.
+
+| Policy | Single steps | Pair steps | Accepted | Estimated tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Margin 1.5 | 154 | 244 | 169 | 11.99 |
+| Top-50 probability at least 0.80 | 196 | 207 | 164 | 12.14 |
+| Only correct pairs with hindsight | 183 | 192 | 192 | 13.05 |
+
+The probability uses unscaled logits and the sum of exp(score
+minus best) over the other 49 entries. A sum above 0.25 rules
+out 80% mass, so the loop can stop early. The target still
+uses its own temperature, penalties and RNG. Keep the existing
+margin fallback for greedy decoding and shortlist ties.
+
+## Live comparisons
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --tokens 64 \
+  --pack-q4 q8+q6 --mtp --baseline "$previous" --baseline-pack-q4 q8+q6 --baseline-mtp
+```
+
+| Trial | Topics × cap | Baseline decode | Trial decode | Baseline incl. startup | Trial incl. startup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Five workers, margin 1.5 | 3 × 64 | 10.70 | 11.35 | 6.86 | 7.05 |
+| Probability 0.80, four workers | 3 × 64 | 10.79 | 11.29 | 7.01 | 7.13 |
+| Probability 0.80, four workers | 6 × 48 | 11.44 | 11.44 | 7.37 | 7.46 |
+
+For five workers use `--threads 5` against four on the same
+compact build. Four successive rates were 10.53, 11.05, 11.68
+and 10.87 tok/s. The five-worker rate improved in both orders
+and on five of six paired turns. Use five automatically on Linux
+Tiger Lake with eight available logical CPUs in GCC 11+ builds.
+Preserve CPU quotas, explicit overrides and the previous default
+on other systems. The six-topic router comparison below used four
+workers. It was not repeated with five.
+
+The 80% rule reduced rejections from 27 to 14 on the standard
+questions at the cost of one accepted proposal. On the extended
+set the mean was unchanged and the minimum dropped from 10.22
+to 8.09. The final baseline overlapped a short rebuild. All
+seeded transcripts in the live comparisons matched. Drop the
+probability trial and retain the original margin of 1.5.
+
+# Lossless router copy and expert read-ahead
+
+Same build, hardware and model as below. Use three prompts, 32
+tokens per turn, four automatic workers and both execution orders.
+The CPU backend can store the high 16 bits of each FP32 routing
+weight in the existing packing allocation. Check every low half
+before publishing the copy. A single nonzero bit disables it for
+the whole matrix. Reconstruct the original FP32 values and preserve
+the four accumulators and reduction order for one or two tokens.
+Prefill on larger batches continues to use the original matrix.
+
+All 41 gates on the measured model fit exactly. The copy costs
+41 MiB after loading. It saves 1 MiB per gate read compared with
+streaming the FP32 matrix once. The existing allocation is retried
+without the copy if the larger allocation fails.
+
+| Trial | Baseline decode | Trial decode | Baseline incl. startup | Trial incl. startup |
+| --- | ---: | ---: | ---: | ---: |
+| Next expert matrix MADV_WILLNEED | 11.66 | 11.83 | 5.66 | 5.86 |
+| Paired FP32 router vs generic | 11.12 | 11.75 | 5.65 | 5.54 |
+| Compact router vs paired FP32 | 12.03 | 12.74 | 6.04 | 5.94 |
+
+A separate in-process trial assigned gate implementations by
+layer number modulo three. Worker zero measured median times
+including the graph barrier in microseconds.
+
+| Kernel | Single | Pair |
+| --- | ---: | ---: |
+| Generic | 67 | 69 |
+| Paired FP32, generic for single | 64.5 | 63 |
+| Compact | 31 | 32 |
+
+The compact comparison gave 11.36, 12.34, 13.17 and 12.78 tok/s,
+with 2,446, 2,125, 1,242 and 793 MiB read. All seeded outputs
+matched. File caching favors later sessions.
+
+Discard read-ahead. For every selected expert in a decode layer,
+workers requested pages of the next matrix sharing its ID tensor.
+On the diagnostic six-topic run described below, throughput fell
+from 11.80 to 11.30, with roughly 1,983 MiB read during decode
+against 1,098. The OS may already have scheduled nearby reads.
+
+Keep the compact router. Against the previous generic router,
+`--extended --tokens 48` gave 11.23 to 11.74 tok/s over 564
+intervals per build. Including startup the rates were 7.42 and
+7.56. Session rates were 11.14, 11.87, 11.61 and 11.32. Five of
+six topics improved in both orders. Harbour lost 2.68% in reverse
+order. All transcripts matched. Two of twelve turns per build hit
+13 tok/s. The aggregate still needs about 8.26 ms less per interval.
+
+# Decode I/O and shared IQ3 verification
+
+Same hardware and configuration as below. Comparing the previous
+split-row build and fused IQ3 with `--extended --tokens 48` gave
+11.16 and 11.61 tok/s over 564 intervals each. Including startup
+the rates were 7.43 and 7.53. Sessions in time order were 11.30,
+11.86, 11.36 and 11.03 tok/s. All seeded transcripts matched.
+Two of twelve fused turns reached 13 tok/s. Library and recipe
+improved in both orders. The other four topics were mixed.
+
+In a temporary diagnostic, sample Linux getrusage(RUSAGE_SELF)
+at each token in one fused session. After the first token of each
+answer, 282 intervals took 23.91 seconds (11.80 tok/s). Exclude
+85 intervals shorter than 10 ms from the table because they emit
+the second token of an already verified pair. Group the remaining
+calls by target width before rejection, then sort by block input
+and split into quartiles. Values include drafting and sampling.
+
+| Width | Calls | Total input MiB | Mean ms by input quartile, lowest to highest |
+| --- | ---: | ---: | --- |
+| Single | 77 | 164.5 | 98.31, 101.74, 105.21, 110.50 |
+| Pair | 120 | 933.4 | 121.19, 124.36, 134.89, 149.14 |
+
+Only three calls issued no reads. The association with latency
+does not measure stall time directly. Using the lowest quartile
+means throughout would imply roughly 12.75 tok/s before accounting
+for the short intervals. The full process read 5,416 MiB, mostly
+outside decode. No diagnostic instrumentation ships in the chat.
+
+# Fused IQ3 expert products and the 13 tok/s target
+
+Qwen4-35B-A3B UD-IQ3_XXS, i7-1195G7, 15 GiB, four automatic
+workers, native Release, chat packing, NextN, context 32,000,
+seed 2026. Use the command in the next section with the previous
+split-row build. The current benchmark defaults to 13 tok/s,
+or 76.92 ms per confirmed interval.
+
+When two positions share an IQ3_S or IQ3_XXS expert, decode the
+grid indices, signs and scales once. Update two independent Q8_K
+products with the original FMA order. Keep the existing single
+product for other formats and CPUs. The expert dispatch is now
+in `src/backend/qwen_experts.inc`. The decode tests compare both
+IQ3 formats to generic routing with shared and per-slot inputs,
+duplicate and missing IDs and one to four workers. The isolated
+dot test checks 3,500 outputs against the original x86 kernels.
+
+| Trial | Tokens per topic | Baseline decode | Trial decode | Baseline incl. startup | Trial incl. startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared IQ3 unpacking | 32 | 11.47 | 11.99 | 5.47 | 5.65 |
+| Expert tiles 128 to 32 rows | 48 | 11.50 | 11.20 | 6.67 | 6.40 |
+| Draft margin 1.5 to 0.9 on CPUs 0–3 | 64 | 10.48 | 10.32 | 6.99 | 6.58 |
+| Four output rows at a time in paired Q4 | 32 | 11.52 | 11.46 | 5.60 | 5.35 |
+
+All comparisons used the same three natural prompts in both
+orders and produced byte-identical seeded outputs. With fused IQ3
+the four successive rates were 10.79, 12.43, 11.58 and 12.24,
+with 5,095, 3,841, 3,753 and 3,015 MiB read. The reverse order
+lost throughput, so the independent gain remains uncertain.
+Keep the shared unpacking for further tests. Use it as baseline
+for the remaining rows. Reject the three subsequent trials.
+The lower margin made seven more proposals and accepted none
+extra per session. A separate six-worker run with `--extended
+--tokens 64` reached 11.29 tok/s on 378 intervals and 8.32
+including startup. No turn in that session reached 13 tok/s.
+
+# Expert row reuse at a 14 tok/s target
+
+Qwen4-35B-A3B UD-IQ3_XXS, i7-1195G7, 15 GiB, four automatic
+workers, native Release, chat packing, NextN, context 32,000,
+seed 2026. Compare against the combined DeltaNet and IQ4_XS build
+below. The benchmark now defaults to 14 tok/s (71.43 ms per
+confirmed interval). Run each comparison in both orders.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --tokens 32 \
+  --pack-q4 q8+q6 --mtp --baseline "$previous" --baseline-pack-q4 q8+q6 --baseline-mtp
+```
+
+[llama.cpp MoE cache](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md)
+describes moving experts between backing storage and a device cache.
+[NInfer](https://github.com/iosub/qwen4-ninfer-all/blob/master/docs/qwen4-35b-a3b.md)
+also describes GPU residency and MTP. Here both activations already
+run on the CPU. When two positions select the same expert, compute
+both dot products consecutively while the weight row is hot.
+
+| Trial | Topics | Baseline decode | Trial decode | Baseline incl. startup | Trial incl. startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared expert, first tile does both products | 3 | 11.08 | 11.95 | 5.40 | 5.71 |
+| Single-position Q4, four rows with shared correction | 3 | 11.54 | 11.22 | 5.69 | 5.53 |
+| Shared expert, split rows across both tiles | 6 | 11.01 | 11.73 | 6.25 | 6.62 |
+
+Drop the single-position Q4 trial. The first expert prototype
+regressed in reverse order and assumed unique IDs. Keep the split
+version. It pairs only the first matching slots, leaving duplicates
+independent. Tests include shared and per-slot inputs, missing IDs
+and duplicates in both positions, with one to four workers.
+
+Use `--extended` for the six-topic comparison. Session rates were
+10.67, 11.51, 11.96 and 11.37 tok/s with 5,335, 5,438, 3,597 and
+6,577 MiB read. Five topics improved in both orders. Recipe reached
+15.82 and 14.21 tok/s, losing 3.07% in the reverse comparison.
+All seeded outputs matched byte for byte. The measured gain of
+6.5% includes variation in disk activity and is specific to these
+short answers. The overall gap is about 13.82 ms per interval.
+
+With the split version on both sides, add `--threads 6` for the
+standard three prompts. Four vs six workers gave 11.77 vs 12.06
+tok/s and 5.81 vs 5.82 including startup. Only code improved.
+Keep four automatic workers given the losses on both other topics
+in both orders. All transcripts matched.
+
+# Row-wise DeltaNet and expert projections
+
+Qwen4-35B-A3B UD-IQ3_XXS, i7-1195G7, 15 GiB, four automatic
+workers, Release, chat packing, NextN, context 32,000 and seed 2026.
+Use the command in the next section with the previous executable.
+Each comparison runs baseline, trial, trial, baseline in fresh
+processes. Decode aggregates confirmed intervals across all answers.
+The startup-inclusive rate also counts the first tokens.
+
+## Where the time goes
+
+Temporary worker-zero timers around graph operations, including the
+barrier, on the three standard questions capped at 24 tokens gave
+the following medians in ms per target call. Totals include timer
+and logging overhead. Component medians need not sum to the total.
+
+| Operation | Single | Pair |
+| --- | ---: | ---: |
+| Whole target graph | 114.33 | 147.41 |
+| IQ3_XXS experts | 11.87 | 24.46 |
+| IQ3_S experts | 11.41 | 19.73 |
+| IQ4_XS experts | 6.35 | 12.49 |
+| Q4_K experts | 2.18 | 4.67 |
+| QKV and gate | 17.89 | 19.15 |
+| Vocabulary projection | 10.94 | 11.70 |
+| SSM output | 9.55 | 9.50 |
+| Gated DeltaNet | 4.19 | 5.75 |
+
+For 128-wide states, process one row through pending and current
+tokens before moving to the next row. Store the committed state
+after replay when rollback is enabled, otherwise after the final
+token. The AVX-512 path keeps the reduction order of ggml. Other
+shapes, longer batches, vector gates and reference mode retain
+the original implementation. The decode test compares both scores
+and states byte for byte with reference mode.
+
+A second trial unpacks two IQ4_XS groups together and applies
+their separate signed scales with AVX-512. In a separate diagnostic
+on 64 tokens per topic, alternate old and new implementations in
+groups of target calls in the same process. Worker-zero median
+times per operation in microseconds, including synchronization,
+were as follows. The output matched the original executable.
+
+| Operation | Original single | Trial single | Original pair | Trial pair |
+| --- | ---: | ---: | ---: | ---: |
+| DeltaNet | 114 | 91 | 173 | 128 |
+| IQ4_XS | 167 | 158 | 353 | 318 |
+
+## Full sessions
+
+| Comparison | Baseline decode | Trial decode | Baseline incl. startup | Trial incl. startup |
+| --- | ---: | ---: | ---: | ---: |
+| Original vs DeltaNet, 3 × 64 | 10.52 | 10.68 | 7.02 | 7.09 |
+| DeltaNet vs both, 3 × 64 | 10.86 | 10.63 | 7.04 | 6.72 |
+| Original vs both, 6 × 48 | 10.92 | 11.20 | 7.17 | 7.44 |
+
+Use `--extended --tokens 48` for the final comparison. All output
+hashes matched within each comparison. The final session rates were
+10.66, 11.24, 11.17 and 11.20 tok/s with 7,521, 5,734, 6,481 and
+6,423 MiB of input. The first baseline read substantially more.
+The reversed comparison was nearly flat. Word count, music and
+library improved in both orders. Weather lost 4.29% and 5.41%.
+The fastest modified turn was the recipe at 13.53 tok/s.
+No measured turn reached 15.
+
+Keep the two CPU paths for the lower local operation timings
+and the combined six-topic result. The isolated IQ4_XS session
+comparison regressed, so its independent throughput benefit
+remains uncertain. The numerical tests cover 1,500 randomized
+quantized products and 14 DeltaNet configurations. No change
+to the model, draft settings, target vocabulary or expert count.
+At 11.20 tok/s a further 22.62 ms per confirmed interval must
+be saved to reach the target.
+
+# Mixed CPU decode at a 15 tok/s target
+
+Use Qwen4-35B-A3B UD-IQ3_XXS, i7-1195G7, 15 GiB, Release,
+seed 2026, 32,000 positions and the chat conversion. Run C code,
+Linux explanation and fiction in one session, 64 tokens per answer.
+The 189 intervals exclude first tokens. Only confirmed tokens count.
+The benchmark script now also reports total generated tokens divided
+by elapsed process time, including load, prefill and teardown. It
+excludes warmups from both totals. The default comparison target is
+15 tok/s (66.67 ms per interval).
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --tokens 64 \
+  --pack-q4 q8+q6 --mtp --baseline "$previous" --baseline-pack-q4 q8+q6 --baseline-mtp
+```
+
+[Qw4](https://github.com/Eric-Lautanen/qw4) uses CPU SIMD kernels
+and streams experts when RAM is limited. Its mapping experiments
+support keeping the local mapped expert path. The
+[Qwen4 engine comparison](https://github.com/sayomiyori/qwen4-35b-a3b-lab)
+uses RTX 3090 hardware. Those rates do not predict laptop CPU performance.
+
+## Temporary target approximations
+
+With six workers, project the first 32,768 and last 4,096 rows,
+masking the gap before sampling. Change the expert count on both
+the target and draft. These exploratory trials change the text and
+the number of workers relative to the initial chat run.
+
+| Experts and vocabulary | Code | Explanation | Fiction | Session tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| 8, full, four workers | 10.65 | 9.52 | 10.13 | 10.08 |
+| 8, reduced | 11.46 | 13.29 | 10.91 | 11.80 |
+| 4, reduced | 12.52 | 13.09 | 12.08 | 12.55 |
+| 2, reduced | 11.68 | 13.36 | 12.02 | 12.31 |
+
+Discard all three approximations. The restricted head excludes
+valid French tokens, four experts produced malformed French and
+two produced unrelated English responses. Smaller expert counts
+also leave the specialized eight-expert dispatch path.
+
+## IQ3 scale multiplication
+
+For each group of four bytes, the greatest grid magnitudes are
+62 (XXS) and 15 (S). The signed dot fits in 16 bits even at
+4 × 62 × 128 = 31,744. Each scale fits in the low half of a
+32-bit lane with zero in the upper half. This allows VPMADDWD
+in place of VPMULLD with the same accumulation order.
+
+Four workers, previous / trial / trial / previous. Session rates
+were 10.14, 10.45, 10.48 and 10.94 tok/s. All answers matched
+byte for byte. Across both orders the rate moved from 10.52 to
+10.46 tok/s. Input ranged from 4,939 to 7,007 MiB. Six workers
+on the trial reached 10.51 tok/s and 7.06 tok/s including startup
+and prompts. Discard the change despite 1,000 successful IQ3
+comparisons. Keep four automatic workers.
+
+## Paired Q4 projection
+
+On a pair of positions the 8,192-column kernel reserves 256
+activation blocks per worker. Keeping the corrections as signed
+16-bit integers and the scales in their original FP16 format cuts
+the three arrays from 48 to 32 KiB per worker. Each correction
+has magnitude at most 4 × 8 × 128. Expand both vectors inside
+the row loop. The local L1 data cache is 48 KiB per core.
+
+The initial session reached 10.33 tok/s. Four-worker comparison
+in both orders gave 10.54, 10.27, 10.32, 10.51 tok/s with matching
+output. Across 378 intervals per build, decode fell from 10.53 to
+10.30 tok/s. Including startup and teardown it fell from 7.05 to
+6.90 tok/s. Restore the original paired kernel.
+
+The 15 tok/s target allows 12.60 seconds per 189 intervals, compared
+with about 17.95 seconds measured. At the earlier station timings
+below, even a hypothetical perfect proposal every round yields
+2,000 / (133.47 + 4.52) = 14.49 tok/s before sampling. This is a
+cost estimate for those timings. Further work needs to reduce time
+per target call as well as improve acceptance.
+
 # French fiction on CPU
 
 Compare the previous chat default (margin 0.5) with history-aware

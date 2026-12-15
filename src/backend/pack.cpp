@@ -3,6 +3,7 @@
 #include "llama-model.h"
 #include "ggml-cpu.h"
 #include "ggml-cpp.h"
+#include "qwen_router.h"
 
 #include <algorithm>
 #include <chrono>
@@ -55,7 +56,22 @@ extern "C" ggml_backend_buffer_t mini_pack_weights(llama_model *model, bool incl
     // Only the measured UD-IQ3_XXS layout has been validated for this conversion.
     if (matrices.size() != (include_q6 ? 413u : 382u) ||
         before != (include_q6 ? 2095177728u : 1058684928u)) return nullptr;
+    std::vector<ggml_tensor *> routers;
+#ifdef MINI_VERIFY_FOUR
+    if (ggml_cpu_has_avx512()) {
+        for (const auto &entry : model->tensors_by_name) {
+            if (mini_router_eligible(entry.second)) routers.push_back(entry.second);
+        }
+    }
+#endif
+    const size_t router_base = size;
+    size += routers.size() * 2048 * 256 * sizeof(uint16_t);
     ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(cpu, size));
+    if (!buffer && !routers.empty()) {
+        routers.clear();
+        size = router_base;
+        buffer.reset(ggml_backend_buft_alloc_buffer(cpu, size));
+    }
     if (!buffer) return nullptr;
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     auto *base = static_cast<char *>(ggml_backend_buffer_get_base(buffer.get()));
@@ -89,6 +105,11 @@ extern "C" ggml_backend_buffer_t mini_pack_weights(llama_model *model, bool incl
 
     if (!progress(0, data)) return nullptr;
 
+    auto *compact = reinterpret_cast<uint16_t *>(base + router_base);
+    for (auto *t : routers) {
+        mini_pack_router(t, compact);
+        compact += 2048 * 256;
+    }
     // Publish only after every row is ready, before building the inference graph.
     for (const auto &m : matrices) {
         auto *t = m.tensor;

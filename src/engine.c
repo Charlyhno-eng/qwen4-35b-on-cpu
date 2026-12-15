@@ -26,7 +26,7 @@
 
 enum {
     PREFILL_BATCH = 512,
-    FRAME_SIZE = 32, SYSTEM_SIZE = 128, MAX_AUTO_THREADS = 4,
+    FRAME_SIZE = 32, SYSTEM_SIZE = 128, DEFAULT_THREAD_CAP = 4,
     THINK_LIMIT = 256,
     CHAT_SEQUENCE = 0, GENERATION_SEQUENCE = 1,
 };
@@ -153,7 +153,12 @@ static int auto_threads(void)
     if (cpus <= 0) {
         return 1;
     }
-    const int limit = cpus < MAX_AUTO_THREADS ? (int)cpus : MAX_AUTO_THREADS;
+    int cap = DEFAULT_THREAD_CAP;
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __GNUC__ >= 11 && !defined(__clang__)
+    // Five workers won both decode comparisons on four-core Tiger Lake.
+    if (cpus == 8 && __builtin_cpu_is("tigerlake")) cap = 5;
+#endif
+    const int limit = cpus < cap ? (int)cpus : cap;
 #ifdef __linux__
     return quota_threads(limit);
 #else
