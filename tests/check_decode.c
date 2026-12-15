@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "../src/backend/qwen_router.h"
+#include "../src/backend/qwen_pack.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -226,6 +227,24 @@ static void check_delta(int tokens, int replay, bool keep) {
     ggml_free(ctx);
 }
 
+static void check_packing(void) {
+#ifdef MINI_PACK_AVX512
+    if (!MINI_PACK_AVX512) return;
+    float row[256];
+    unsigned char ref[8 * 18], packed[8 * 18];
+    for (int i = 0; i < 1000; ++i) {
+        for (int j = 0; j < 256; ++j) row[j] = sample();
+        memset(row, 0, 32 * sizeof(float));
+        // Equal magnitudes with opposite signs across the two halves.
+        row[32 + i % 16] = i % 2 ? 0.75f : -0.75f;
+        row[48 + i % 16] = -row[32 + i % 16];
+        ggml_get_type_traits_cpu(GGML_TYPE_Q4_0)->from_float(row, ref, 256);
+        mini_pack_q4(row, packed, 256);
+        GGML_ASSERT(memcmp(ref, packed, sizeof(ref)) == 0);
+    }
+#endif
+}
+
 int main(void) {
     ggml_cpu_init();
     srand(2026);
@@ -250,6 +269,7 @@ int main(void) {
     check_verification(ctx, GGML_TYPE_Q4_0, 8192);
 #endif
     check_streams(ctx);
+    check_packing();
     ggml_free(ctx);
     puts("Decode comparisons passed");
 }

@@ -4,6 +4,7 @@
 #include "ggml-cpu.h"
 #include "ggml-cpp.h"
 #include "qwen_router.h"
+#include "qwen_pack.h"
 
 #include <algorithm>
 #include <chrono>
@@ -78,7 +79,10 @@ extern "C" ggml_backend_buffer_t mini_pack_weights(llama_model *model, bool incl
 #ifdef MADV_HUGEPAGE
     advise_pages(base, size, MADV_HUGEPAGE);
 #endif
-    const auto pack = ggml_get_type_traits_cpu(GGML_TYPE_Q4_0)->from_float;
+    auto pack = ggml_get_type_traits_cpu(GGML_TYPE_Q4_0)->from_float;
+#ifdef MINI_PACK_AVX512
+    if (MINI_PACK_AVX512) pack = mini_pack_q4;
+#endif
     const int count = std::min(threads, 4);
     std::vector<float> scratch(max_cols * count);
     auto convert = [&](int worker) {

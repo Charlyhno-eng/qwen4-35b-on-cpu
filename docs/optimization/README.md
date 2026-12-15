@@ -1,3 +1,49 @@
+# Time to first visible token
+
+On the i7-1195G7 with 15 GiB, native Release, five automatic workers,
+use Qwen4-35B-A3B UD-IQ3_XXS with the chat weight conversion and NextN.
+Start a fresh process for each session, without clearing the Linux file
+cache. Time from launch to the first byte on a flushed stdout pipe.
+The benchmark's own first-token counter excludes model loading.
+
+```sh
+build/qwen4-35b-on-cpu-bench --model "$model" --pack-q4 q8+q6 --mtp \
+  -c 32000 -s 2026 -n 32 -p 'Explain why the sky is blue.' \
+  -p 'Write a short poem about the sunset.' \
+  -p 'Write a Python function to reverse a list.'
+```
+
+A denotes the previous build and B the trial. Average startup latency
+across sessions. Pool the 31 decode intervals per answer using the
+reported rates. Each session produced three full answers.
+
+| Trial | Order | First byte A → B (s) | Decode A → B (tok/s) |
+| --- | --- | --- | --- |
+| AVX-512 Q4_0 conversion | ABBA | 5.90 → 5.61 | 11.17 → 11.67 |
+| Conversion plus MADV_WILLNEED during packing | BAAB | 5.77 → 5.02 | 12.20 → 11.79 |
+| AVX-512 conversion alone, repeat | BAAB | 6.37 → 5.77 | 12.00 → 11.61 |
+
+Keep the vector conversion alone. Across both orders packing took
+1.80 → 1.31 s and first output took 6.14 → 5.69 s on average.
+Decode was 11.57 → 11.64 tok/s over 372 intervals per build. The
+direction varied by order, so treat decode as unchanged. First output
+ranged from 5.84 to 6.60 s before and 5.06 to 6.49 s after. Disk cache
+and system load affect these measurements. Later turns skip packing.
+Drop the extra read-ahead thread because the faster startup came with
+lower observed decode throughput in its comparison.
+
+A temporary instrumented build compared each packed row against ggml
+during loading. All 413 matrices matched byte for byte. All seeded
+transcripts matched too. The check-decode target covers random blocks,
+zeros and opposite signs tied for the largest magnitude. Builds without
+the required CPU support retain the original converter.
+
+A follow-up BAAB run used the retained vector converter as A. In B,
+worker zero requested just the next matrix with MADV_WILLNEED during
+packing. Under the same conditions first output slowed from 5.64 to
+5.96 s and decode fell from 12.08 to 11.39 tok/s. All answers matched.
+Discard this variant too.
+
 # Confidence of NextN proposals
 
 Use the compact router build below with Qwen4-35B-A3B UD-IQ3_XXS,
