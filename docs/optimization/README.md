@@ -1,3 +1,16 @@
+# [Context capacity](context-capacity.md)
+
+On the i7-1195G7 with 15.4 GiB RAM and 2 GiB swap, test Qwen4-35B-A3B
+UD-IQ3_XXS, native Release, automatic workers, q8+q6 packing, NextN,
+seed 2026 and 64 output tokens. Temporarily raise the benchmark cap from
+32,768 to 1,000,000. With 112 input tokens the warm 32,000 baseline gave
+13.29 tok/s and 901,120 gave 13.05 tok/s. Reservations from 917,504
+through one million failed at the tested sizes. With real documents in
+a 32,768 window, decode went from 11.38 tok/s at 15,776 positions to
+10.25 at 29,821. Reading the two inputs took 625 and 657 seconds before
+first output. Keep the 32,000 default and 32,768 cap given memory
+pressure and input latency.
+
 # Time to first visible token
 
 On the i7-1195G7 with 15 GiB, native Release, five automatic workers,
