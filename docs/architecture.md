@@ -53,7 +53,10 @@ sequence for generation. When the reply contains only visible tokens, the
 engine keeps its decoded attention and convolution state for the next turn.
 If the reply contains hidden reasoning, the engine keeps the state from
 before generation and replays the visible tokens with the next question.
-When the turn needs more room or the caller requests a reset, the engine
-clears the context. The terminal marks automatic resets in the transcript.
+When a turn needs more room, the engine rebuilds the recurrent state from
+the system prompt and a suffix of recent exchanges that fits alongside
+the new request and reply reserve. The replay buffer holds at most 512
+tokens and 16 exchanges. Explicit resets empty this buffer. The terminal
+marks automatic rebuilds in the transcript.
 
 Git ignores build directories, GGUF files and the local model preference.

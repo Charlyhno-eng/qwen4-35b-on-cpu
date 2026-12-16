@@ -21,6 +21,10 @@ typedef struct {
 
 extern const MiniEngineApiV4 mini_engine_api_v4;
 
+// Optional extension for the terminal. Older modules still support chat.
+typedef void (*MiniSetProgress)(MiniEngine *, MiniProgress, void *);
+extern const MiniSetProgress mini_engine_progress;
+
 // The terminal loader may release the module after closing its engine.
 void mini_unload_engine(void);
 

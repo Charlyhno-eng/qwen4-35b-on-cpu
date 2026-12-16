@@ -6,6 +6,14 @@ can open `qwen4-35b-on-cpu-engine.so` and look up `mini_engine_api_v4` using
 [engine_module.h](../src/app/engine_module.h). The module also exports
 `mini_engine_api_v3` for existing clients.
 
+Call `mini_set_progress(engine, callback, data)` on an idle engine to track
+prompt processing. The callback receives the processed and total input tokens,
+elapsed seconds and your data pointer on the inference thread. It runs before
+the first batch and after each completed batch. Keep the data valid until
+you unregister with `mini_set_progress(engine, NULL, NULL)` or close the
+engine. Dynamic clients can look up the optional `mini_engine_progress`
+symbol as a `const MiniSetProgress *` and call through it if available.
+
 `mini_generate_grammar(engine, prompt, grammar, max_tokens, full_logits, cancel, output, data)`
 streams the reply through `output`. Pass `NULL` for the grammar to use the usual chat
 sampler. A non-null grammar is a NUL-terminated GBNF string with a `root` rule.
@@ -26,7 +34,8 @@ the chunks.
 
 Open the model once and serialize calls on the engine. Each request starts its
 grammar from `root` and retains conversation history unless the context fills or
-you call `reset`. Call `reset` between independent requests to clear the history and
+you call `reset`. On overflow, `context_reset` signals a rebuild which may
+retain recent exchanges within a 512-token replay budget. Call `reset` between independent requests to clear the history and
 keep the model loaded. To stop a request from another thread, set the atomic
 cancellation flag. Keep the module loaded until you close the engine.
 

@@ -2,6 +2,8 @@
 #include "terminal_io.h"
 
 #include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -28,14 +30,52 @@ void mini_report_stats(MiniStats stats, MiniEngineStatus status)
     }
 }
 
+// Read system batteries only. A wireless accessory may also report discharge.
+static const char *battery_status(void)
+{
+    DIR *supplies = opendir("/sys/class/power_supply");
+    if (!supplies) return "";
+    const char *label = "";
+    struct dirent *entry;
+    while ((entry = readdir(supplies))) {
+        if (entry->d_name[0] == '.') continue;
+        char path[288];
+        snprintf(path, sizeof(path), "%s/uevent", entry->d_name);
+        int fd = openat(dirfd(supplies), path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char info[4096];
+        ssize_t n = read(fd, info, sizeof(info) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        info[n] = '\0';
+        if (!strstr(info, "POWER_SUPPLY_TYPE=Battery\n") ||
+            strstr(info, "POWER_SUPPLY_SCOPE=Device\n")) continue;
+        if (strstr(info, "POWER_SUPPLY_STATUS=Discharging\n")) {
+            label = " | On battery";
+            break;
+        }
+        if (strstr(info, "POWER_SUPPLY_STATUS=Charging\n")) label = " | Charging";
+    }
+    closedir(supplies);
+    return label;
+}
+
 void mini_format_status(char *buffer, size_t size, MiniEngineStatus status)
 {
+    // Only the terminal thread requests status. Avoid polling sysfs per token.
+    static time_t sampled;
+    static const char *power;
+    time_t current = time(NULL);
+    if (!power || sampled != current) {
+        power = battery_status();
+        sampled = current;
+    }
     if (!status.context) {
-        snprintf(buffer, size, "No model loaded.");
+        snprintf(buffer, size, "No model loaded%s", power[0] ? power : ".");
         return;
     }
-    snprintf(buffer, size, "Context %d/%d tokens | %d threads | KV cache F16",
-             status.used_tokens, status.context, status.threads);
+    snprintf(buffer, size, "Context %d/%d tokens | %d threads | KV cache F16%s",
+             status.used_tokens, status.context, status.threads, power);
 }
 
 static double seconds(clockid_t clock)

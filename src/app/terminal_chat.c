@@ -48,6 +48,13 @@ typedef struct {
 } Text;
 
 typedef struct {
+    int processed;
+    int total;
+    double seconds;
+} PromptProgress;
+
+typedef struct {
+    PromptProgress prompt;
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t request;
@@ -100,6 +107,8 @@ typedef struct {
 
 typedef struct {
     Worker worker;
+    PromptProgress prompt;
+    double question_started;
     Job job;
     bool ready;
     bool quit;
@@ -185,6 +194,15 @@ static bool append(Text *text, const char *bytes, size_t length)
     return true;
 }
 
+static void prompt_progress(int processed, int total, double seconds, void *opaque)
+{
+    Worker *worker = opaque;
+    pthread_mutex_lock(&worker->lock);
+    worker->prompt = (PromptProgress){processed, total, seconds};
+    pthread_mutex_unlock(&worker->lock);
+    wake_display(worker->wake_fd);
+}
+
 static void stream(const char *bytes, size_t length, MiniStats stats, void *opaque)
 {
     Worker *worker = opaque;
@@ -221,6 +239,7 @@ static void *run_worker(void *opaque)
             mini_close(worker->engine);
             worker->engine = mini_open(&options, &worker->cancel, &result.error);
             if (worker->engine) {
+                mini_set_progress(worker->engine, prompt_progress, worker);
                 result.error = NULL;
             }
         } else if (job == GENERATE) {
@@ -266,6 +285,7 @@ static bool start_job(Chat *chat, Job job, const char *input)
     worker->job = job;
     worker->input = input;
     worker->result = (MiniResult){0};
+    worker->prompt = chat->prompt = (PromptProgress){0};
     pthread_cond_signal(&worker->request);
     pthread_mutex_unlock(&worker->lock);
     chat->job = job;
@@ -317,6 +337,9 @@ static void start_question(Chat *chat, char *question)
     }
     chat->turns[chat->turn_count++] = (Turn){ .question = question };
     chat->scroll = -1;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    chat->question_started = start.tv_sec + start.tv_nsec / 1e9;
     chat->notice = "Generating…";
 }
 
@@ -360,10 +383,13 @@ static bool receive(Chat *chat)
         worker->pending.length = 0;
     }
     const MiniResult result = worker->result;
+    const PromptProgress prompt = worker->prompt;
     const bool done = worker->job == NO_JOB;
     const MiniEngineStatus status = worker->status;
     pthread_mutex_unlock(&worker->lock);
-    const bool changed = result.stats.tokens != chat->stats.tokens;
+    const bool changed = result.stats.tokens != chat->stats.tokens ||
+        prompt.processed != chat->prompt.processed || prompt.total != chat->prompt.total;
+    chat->prompt = prompt;
     chat->stats = result.stats;
     chat->status = status;
     if (!done) {
@@ -451,6 +477,16 @@ static void edit_model_path(Chat *chat)
     chat->notice = length ? "Edit the GGUF path, then press Enter." : "Enter a GGUF path.";
 }
 
+static void stop_generation(Chat *chat)
+{
+    if (chat->job == GENERATE) {
+        atomic_store_explicit(&chat->worker.cancel, true, memory_order_relaxed);
+        chat->notice = "Stopping…";
+    } else {
+        chat->notice = "No response in progress.";
+    }
+}
+
 static bool submit(Chat *chat, char *line)
 {
     char *question = mini_trim_line(line);
@@ -464,6 +500,8 @@ static bool submit(Chat *chat, char *line)
     }
     if (!strcmp(question, "/help")) {
         chat->help = !chat->help;
+    } else if (!strcmp(question, "/stop")) {
+        stop_generation(chat);
     } else if (status) {
         chat->help = false;
         chat->show_status = !chat->show_status;
@@ -746,7 +784,8 @@ static const char *const help_text[] = {
     "/model           Edit the current or default GGUF path.",
     "/model <path>    Load and remember the specified GGUF.",
     "/new             Start a fresh conversation.",
-    "/status          Show or hide context, threads and cache details.",
+    "/status          Show context, threads, cache and power details.",
+    "/stop or Ctrl+G  Stop the current response and keep the chat open.",
     "/unload          Close the model and clear the conversation.",
     "Tab              Complete the suggested slash command.",
     "Ctrl+C, Ctrl+D   Exit the chat (Ctrl+D on an empty prompt).",
@@ -756,7 +795,7 @@ static const char *const help_text[] = {
 };
 
 static const wchar_t *const commands[] = {
-    L"/help", L"/model", L"/new", L"/quit", L"/status", L"/unload",
+    L"/help", L"/model", L"/new", L"/quit", L"/status", L"/stop", L"/unload",
 };
 
 enum { COMMAND_COUNT = sizeof(commands) / sizeof(commands[0]) };
@@ -935,6 +974,16 @@ static void render_chat(Chat *chat)
                 chat->stats.tokens_per_second, chat->stats.first_seconds, status.used_tokens,
                 status.context, chat->resources.rss_mib, chat->cpu_percent, chat->stats.tokens);
         }
+    } else if (chat->job == GENERATE && chat->prompt.total) {
+        const PromptProgress p = chat->prompt;
+        if (p.seconds > 0) {
+            snprintf(metrics, sizeof(metrics), "Prompt %d/%d | %.1f tok/s | RAM %.1f MiB | CPU %.0f%%",
+                     p.processed, p.total, p.processed / p.seconds, chat->resources.rss_mib, chat->cpu_percent);
+        } else {
+            double elapsed = chat->resources.wall - chat->question_started;
+            snprintf(metrics, sizeof(metrics), "Prompt 0/%d | %.0f s | RAM %.1f MiB | CPU %.0f%%",
+                     p.total, elapsed > 0 ? elapsed : 0, chat->resources.rss_mib, chat->cpu_percent);
+        }
     } else if (chat->ready && status.context) {
         snprintf(metrics, sizeof(metrics), "Context %d/%d | RAM %.1f MiB | CPU %.0f%%",
                  status.used_tokens, status.context, chat->resources.rss_mib, chat->cpu_percent);
@@ -949,11 +998,7 @@ static void render_chat(Chat *chat)
         paint_help(chat, columns, height);
     } else if (chat->show_status) {
         char details[128];
-        if (chat->job == NO_JOB) {
-            mini_format_status(details, sizeof(details), chat->status);
-        } else {
-            snprintf(details, sizeof(details), "Status available when the current operation finishes.");
-        }
+        mini_format_status(details, sizeof(details), chat->ready ? chat->status : (MiniEngineStatus){0});
         mvaddnstr(HEADER_ROWS, 0, details, columns - 1);
     } else if (welcome) {
         paint_welcome(columns, height, mini_preferred_model(chat->preference) != NULL);
@@ -963,6 +1008,9 @@ static void render_chat(Chat *chat)
     const char *shortcuts = welcome
         ? "/help  /model  /status  /unload  Ctrl+C Exit"
         : "/help  /model  /status  /unload  /new  Ctrl+C Exit";
+    if (chat->job == GENERATE) {
+        shortcuts = "Ctrl+G Stop  Enter Queue  /status  Ctrl+C Exit";
+    }
     const wchar_t *matches[COMMAND_COUNT];
     const size_t count = command_matches(chat, matches);
     if (count) {
@@ -1075,6 +1123,8 @@ static void read_key(Chat *chat, int kind, wint_t key)
             free(chat->saved_draft);
             chat->saved_draft = NULL;
         }
+    } else if (kind == OK && key == 7) {
+        stop_generation(chat);
     } else if (kind == OK && key == 3) {
         atomic_store_explicit(&interrupted, SIGINT, memory_order_relaxed);
     } else if (kind == OK && key == 4 && !chat->length) {

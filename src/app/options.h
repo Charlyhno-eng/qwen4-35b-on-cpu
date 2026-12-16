@@ -14,5 +14,5 @@ static inline int mini_default_context(void)
             return (int)context;
         }
     }
-    return DEFAULT_CHAT_CONTEXT;
+    return 0; // Resolve available memory only when opening a model.
 }

@@ -13,7 +13,7 @@ typedef struct MiniEngine MiniEngine;
 typedef struct {
     const char *model_path;
     int threads; // Zero selects a thread count for the available cores.
-    int context;
+    int context; // Zero selects the chat budget at model load.
     int max_tokens;
     uint32_t seed;
     bool greedy;
@@ -53,6 +53,9 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
 MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
                                 const char **error, const char *pack, bool mtp);
 void mini_close(MiniEngine *engine);
+// Called on the inference thread before prefill and after each completed batch.
+typedef void (*MiniProgress)(int processed, int total, double seconds, void *data);
+void mini_set_progress(MiniEngine *engine, MiniProgress progress, void *data);
 MiniEngineStatus mini_status(const MiniEngine *engine);
 void mini_reset(MiniEngine *engine);
 MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,

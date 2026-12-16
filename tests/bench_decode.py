@@ -57,8 +57,14 @@ def run(binary, model, questions, tokens, pack=None, threads=None, mtp=False):
     proposals = re.findall(r"MTP: (\d+)/(\d+) proposals accepted", report)
     if mtp and len(proposals) != len(questions):
         raise SystemExit(f"Missing draft statistics from {binary}\n{report}")
+    prefill = re.findall(r"Prefill (\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s\)", report)
+    if prefill and len(prefill) != len(questions):
+        raise SystemExit(f"Incomplete prefill statistics from {binary}\n{report}")
     rates = {}
     for turn, (topic, (count, rate, first, context)) in enumerate(zip(questions, stats)):
+        if prefill:
+            inputs, elapsed, speed = prefill[turn]
+            print(f"  {topic:16} prefill {inputs} tokens in {elapsed} s ({speed} tok/s)")
         if mtp:
             accepted, attempted = proposals[turn]
             print(f"  {topic:16} {accepted}/{attempted} proposals accepted")

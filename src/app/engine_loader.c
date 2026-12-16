@@ -98,3 +98,9 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
 {
     return api->generate(engine, question, cancel, output, data);
 }
+
+void mini_set_progress(MiniEngine *engine, MiniProgress progress, void *data)
+{
+    const MiniSetProgress *set = dlsym(module_handle, "mini_engine_progress");
+    if (set) (*set)(engine, progress, data);
+}

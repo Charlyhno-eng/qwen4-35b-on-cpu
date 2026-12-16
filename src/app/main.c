@@ -141,6 +141,7 @@ static int run_lines(MiniOptions options, MiniModelPreference *preference)
         const MiniResources after = mini_resources();
         fprintf(stderr, "RAM %.1f MiB | CPU %.0f %%\n", after.rss_mib, mini_cpu_percent(before, after));
         if (result.error) {
+            status = 1;
             fprintf(stderr, "%s\n", result.error);
         } else if (result.status == MINI_LIMIT) {
             fputs("Response limit reached.\n", stderr);

@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "engine.h"
+#include "app/options.h"
 #include "backend/qwen_chat_sampler.h"
 
 #include <ggml-cpu.h>
@@ -42,15 +43,19 @@ static const char system_message[] =
     "Develop complex answers in Markdown. Keep simple answers brief. Follow the requested length. "
     "Read typos in context. Acknowledge receipt briefly when asked.<|im_end|>\n";
 
-ggml_backend_buffer_t mini_pack_weights(struct llama_model *model, bool include_q6, int threads,
-                                        bool quiet, llama_progress_callback progress, void *data);
+struct MiniPacked;
+void mini_free_packed(struct MiniPacked *packed);
+struct MiniPacked *mini_pack_weights(struct llama_model *model, bool include_q6, int threads,
+                                        const char *path, bool quiet, llama_progress_callback progress, void *data);
 
 struct MiniEngine {
-    ggml_backend_buffer_t packed;
+    struct MiniPacked *packed;
     struct llama_model *model;
     struct llama_context *context;
     struct llama_context *draft;
-    bool report_draft;
+    bool benchmark;
+    MiniProgress progress;
+    void *progress_data;
     struct llama_batch_ext *draft_batch;
     struct llama_batch_ext *batch;
     const struct llama_vocab *vocab;
@@ -58,6 +63,11 @@ struct MiniEngine {
     struct ggml_threadpool *pool;
     llama_token *prompt;
     llama_token *answer;
+    // Complete visible turns only, independent of temporary reasoning states.
+    llama_token history[PREFILL_BATCH];
+    int starts[16];
+    int turns;
+    int history_count;
     llama_token system[SYSTEM_SIZE];
     llama_token start[FRAME_SIZE];
     llama_token turn[FRAME_SIZE];
@@ -85,18 +95,14 @@ static double now(void)
 }
 
 #ifdef __linux__
-static int quota_threads(int limit)
+static char *current_group(char line[PATH_MAX])
 {
-    if (limit == 1) {
-        return limit;
-    }
     FILE *groups = fopen("/proc/thread-self/cgroup", "r");
     if (!groups) {
-        return limit;
+        return NULL;
     }
-    char line[PATH_MAX];
     char *group = NULL;
-    while (fgets(line, sizeof(line), groups)) {
+    while (fgets(line, PATH_MAX, groups)) {
         if (strncmp(line, "0::/", 4) == 0) {
             char *end = strchr(line, '\n');
             if (end) {
@@ -108,8 +114,16 @@ static int quota_threads(int limit)
     }
     fclose(groups);
     if (!group || (strncmp(group, "/..", 3) == 0 && (group[3] == '/' || group[3] == '\0'))) {
-        return limit;
+        return NULL;
     }
+    return group;
+}
+
+static int quota_threads(int limit)
+{
+    char line[PATH_MAX];
+    char *group = current_group(line);
+    if (!group || limit == 1) return limit;
     if (group[1] == '\0') {
         group[0] = '\0';
     }
@@ -146,6 +160,7 @@ static int auto_threads(void)
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 #ifdef __linux__
     cpu_set_t allowed;
+    CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
         cpus = CPU_COUNT(&allowed);
     }
@@ -154,6 +169,32 @@ static int auto_threads(void)
         return 1;
     }
     int cap = DEFAULT_THREAD_CAP;
+#ifdef __linux__
+    // Count physical cores in the allowed CPU set, including partial SMT sets.
+    cpu_set_t seen;
+    CPU_ZERO(&seen);
+    int cores = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed) || CPU_ISSET(cpu, &seen)) continue;
+        char path[128], siblings[4096];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        FILE *file = fopen(path, "r");
+        if (!file) { cores = 0; break; }
+        bool ok = fgets(siblings, sizeof(siblings), file) != NULL;
+        fclose(file);
+        if (!ok) { cores = 0; break; }
+        ++cores;
+        char *p = siblings;
+        while (isdigit((unsigned char)*p)) {
+            long lo = strtol(p, &p, 10), hi = lo;
+            if (*p == '-') { ++p; hi = strtol(p, &p, 10); }
+            for (long i = lo; i <= hi && i < CPU_SETSIZE; ++i) CPU_SET(i, &seen);
+            if (*p != ',') break;
+            ++p;
+        }
+    }
+    if (cores) cap = cores < 8 ? cores : 8;
+#endif
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __GNUC__ >= 11 && !defined(__clang__)
     // Five workers won both decode comparisons on four-core Tiger Lake.
     if (cpus == 8 && __builtin_cpu_is("tigerlake")) cap = 5;
@@ -218,6 +259,49 @@ static bool init_chatml(MiniEngine *engine)
     return true;
 }
 
+// Estimate headroom before touching the model or allocating private weights.
+static unsigned long long available_mib(void)
+{
+    unsigned long long bytes = UINT64_MAX;
+#ifdef __linux__
+    FILE *info = fopen("/proc/meminfo", "r");
+    char line[PATH_MAX];
+    if (info) {
+        unsigned long long kb;
+        while (fgets(line, sizeof(line), info)) {
+            if (sscanf(line, "MemAvailable: %llu", &kb) == 1) {
+                bytes = kb * 1024;
+                break;
+            }
+        }
+        fclose(info);
+    }
+    for (char *group = current_group(line); group;) {
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", group);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            FILE *file = fopen(path, "r");
+            unsigned long long limit, used;
+            bool finite = file && fscanf(file, "%llu", &limit) == 1;
+            if (file) fclose(file);
+            if (finite) {
+                snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.current", group);
+                file = fopen(path, "r");
+                if (file && fscanf(file, "%llu", &used) == 1) {
+                    unsigned long long free_bytes = limit > used ? limit - used : 0;
+                    if (free_bytes < bytes) bytes = free_bytes;
+                }
+                if (file) fclose(file);
+            }
+        }
+        char *parent = strrchr(group, '/');
+        if (!parent) break;
+        *parent = 0;
+    }
+#endif
+    return bytes >> 20;
+}
+
 enum WeightMode { ORIGINAL, PACK_Q8, PACK_Q8_Q6, AUTO_Q4 };
 
 static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
@@ -260,9 +344,10 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
 
     const int threads = options->threads ? options->threads : auto_threads();
     engine->threads = threads;
+    engine->benchmark = mode != AUTO_Q4;
     if (mode != ORIGINAL) {
         engine->packed = mini_pack_weights(engine->model, mode != PACK_Q8, threads,
-                                           options->quiet_backend, continue_loading, cancel);
+                                           options->model_path, options->quiet_backend, continue_loading, cancel);
         // Packing publishes all matrices together. Chat can safely use the
         // original mapping on other layouts or allocation failure.
         if (!engine->packed && (mode != AUTO_Q4 || !continue_loading(0, cancel))) {
@@ -291,34 +376,33 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
     engine->context = llama_init_from_model(engine->model, context);
     *error = "Could not allocate the model context.";
     if (!engine->context) {
-        goto failed;
+        goto context_failed;
     }
     engine->batch = llama_batch_ext_init(engine->context);
     if (!engine->batch) {
-        goto failed;
+        goto context_failed;
     }
     struct ggml_threadpool_params pool = ggml_threadpool_params_default(threads);
     pool.poll = 0;
     engine->pool = ggml_threadpool_new(&pool);
     if (!engine->pool) {
-        goto failed;
+        goto context_failed;
     }
     llama_attach_threadpool(engine->context, engine->pool, NULL);
 
     if (mtp) {
         *error = "Could not initialize NextN verification.";
-        if (llama_model_n_layer_nextn(engine->model) != 1 || llama_n_rs_seq(engine->context) < 1) goto failed;
+        if (llama_model_n_layer_nextn(engine->model) != 1 || llama_n_rs_seq(engine->context) < 1) goto context_failed;
         llama_set_embeddings_nextn(engine->context, true, false);
         context.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         context.n_seq_max = 1;
         context.n_rs_seq = 0;
         context.ctx_other = engine->context;
         engine->draft = llama_init_from_model(engine->model, context);
-        if (!engine->draft) goto failed;
+        if (!engine->draft) goto context_failed;
         llama_attach_threadpool(engine->draft, engine->pool, NULL);
-        engine->report_draft = mode != AUTO_Q4;
         engine->draft_batch = llama_batch_ext_init(engine->draft);
-        if (!engine->draft_batch) goto failed;
+        if (!engine->draft_batch) goto context_failed;
         *error = "Insufficient memory to start.";
     }
 
@@ -337,6 +421,12 @@ static MiniEngine *open_engine(const MiniOptions *options, atomic_bool *cancel,
     engine->sampler = mini_chat_sampler_init(engine->vocab, options->seed, options->greedy);
     return engine;
 
+context_failed:
+    // Rebuild both contexts because the main one reserves NextN state too.
+    if (mtp && mode == AUTO_Q4 && continue_loading(0, cancel)) {
+        mini_close(engine);
+        return open_engine(options, cancel, error, mode, false);
+    }
 failed:
     mini_close(engine);
     return NULL;
@@ -350,7 +440,18 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
 #else
     const bool mtp = false;
 #endif
-    return open_engine(options, cancel, error, AUTO_Q4, mtp);
+    MiniOptions resolved = *options;
+    const unsigned long long mib = available_mib();
+    if (!resolved.context) {
+        resolved.context = mib < 4096 ? 4096 : mib < 8192 ? 8192 :
+                           mib < 12288 ? 16384 : DEFAULT_CHAT_CONTEXT;
+    }
+#ifdef MINI_VERIFY_FOUR
+    if ((!setting || !*setting) && mib < 8192) {
+        return open_engine(&resolved, cancel, error, AUTO_Q4, false);
+    }
+#endif
+    return open_engine(&resolved, cancel, error, AUTO_Q4, mtp);
 }
 
 MiniEngine *mini_open_with_pack(const MiniOptions *options, atomic_bool *cancel,
@@ -386,7 +487,7 @@ void mini_close(MiniEngine *engine)
         ggml_threadpool_free(engine->pool);
     }
     llama_model_free(engine->model);
-    if (engine->packed) ggml_backend_buffer_free(engine->packed);
+    mini_free_packed(engine->packed);
     llama_backend_free();
     free(engine);
 #ifdef __GLIBC__
@@ -412,6 +513,7 @@ void mini_reset(MiniEngine *engine)
 {
     llama_synchronize(engine->context);
     llama_memory_clear(llama_get_memory(engine->context), true);
+    engine->turns = engine->history_count = 0;
     engine->position = 0;
     engine->streaming_position = 0;
     engine->pending_answer_count = 0;
@@ -438,14 +540,17 @@ static bool decode(MiniEngine *engine, llama_token *tokens, int count,
 static bool draft_step(MiniEngine *engine, struct llama_context *source, int row,
                        const llama_token *tokens, int count, int position, llama_token *prediction)
 {
+    // Unmasked NextN states are contiguous. Synchronize once per target batch.
+    const size_t width = (size_t)llama_model_n_embd_out(engine->model);
+    float *states = llama_get_embeddings_nextn(source);
+    if (!states) return false;
     struct llama_batch_ext *batch = engine->draft_batch;
     llama_batch_ext_clear(batch);
     for (int i = 0; i < count; ++i) {
         const llama_pos pos = position + i;
         const int idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
-        struct llama_embd state = {llama_get_embeddings_nextn_ith(source, row + i), 1,
-                                   (size_t)llama_model_n_embd_out(engine->model)};
-        if (idx < 0 || !state.data || !llama_batch_ext_set_embd_state(batch, idx, state) ||
+        struct llama_embd state = {states + (size_t)(row + i) * width, 1, width};
+        if (idx < 0 || !llama_batch_ext_set_embd_state(batch, idx, state) ||
             !llama_batch_ext_set_pos(batch, idx, &pos) ||
             !llama_batch_ext_set_output_logits(batch, idx, prediction && i == count - 1)) return false;
     }
@@ -470,12 +575,47 @@ static void remember(MiniEngine *engine, const llama_token *tokens, int count)
     engine->position += count;
 }
 
+// Keep at most one batch for rebuilding the recurrent state after overflow.
+static void save_turn(MiniEngine *engine, const llama_token *turn, int count, int answer_count)
+{
+    const int stored = count + answer_count + engine->end_count;
+    if (stored > PREFILL_BATCH) {
+        engine->turns = engine->history_count = 0;
+        return;
+    }
+    const int slots = (int)(sizeof(engine->starts) / sizeof(engine->starts[0]));
+    int first = engine->turns == slots ? 1 : 0;
+    while (first < engine->turns &&
+           engine->history_count - engine->starts[first] + stored > PREFILL_BATCH) ++first;
+    if (first) {
+        const int offset = first == engine->turns ? engine->history_count : engine->starts[first];
+        engine->history_count -= offset;
+        engine->turns -= first;
+        memmove(engine->history, engine->history + offset, engine->history_count * sizeof(llama_token));
+        for (int i = 0; i < engine->turns; ++i) engine->starts[i] = engine->starts[first + i] - offset;
+    }
+    engine->starts[engine->turns++] = engine->history_count;
+    llama_token *dst = engine->history + engine->history_count;
+    memcpy(dst, turn, count * sizeof(*dst));
+    memcpy(dst + count, engine->answer, answer_count * sizeof(*dst));
+    memcpy(dst + count + answer_count, engine->end, engine->end_count * sizeof(*dst));
+    engine->history_count += stored;
+}
+
+void mini_set_progress(MiniEngine *engine, MiniProgress progress, void *data)
+{
+    engine->progress = progress;
+    engine->progress_data = data;
+}
+
 static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int count,
-                                 atomic_bool *cancel)
+                                 bool use_draft, atomic_bool *cancel)
 {
     // Draft only from this turn's verified states. The target retains the
     // complete conversation, including any previous interrupted answer.
-    if (engine->draft) llama_memory_clear(llama_get_memory(engine->draft), false);
+    if (use_draft) llama_memory_clear(llama_get_memory(engine->draft), false);
+    const double started = engine->progress ? now() : 0;
+    if (engine->progress) engine->progress(0, count, 0, engine->progress_data);
     const int batch_limit = (int)llama_n_ubatch(engine->context);
     for (int offset = 0; offset < count;) {
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
@@ -489,10 +629,13 @@ static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int co
         }
         // Shift across prefill chunks too. The first sampled token completes the final pair.
         const int pairs = batch_size - (int)logits;
-        if (engine->draft && pairs && !draft_step(engine, engine->context, 0, tokens + offset + 1,
+        if (use_draft && pairs && !draft_step(engine, engine->context, 0, tokens + offset + 1,
                                                   pairs, offset, NULL)) return PREFILL_FAILED;
         remember(engine, tokens + offset, batch_size);
         offset += batch_size;
+        if (engine->progress) {
+            engine->progress(offset, count, now() - started, engine->progress_data);
+        }
     }
     return PREFILL_OK;
 }
@@ -627,14 +770,30 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     const int reserve = reply_budget < fresh_room ? reply_budget : fresh_room;
     const int continued_position = engine->position + previous_answer + turn_count;
     const int continued_room = engine->capacity - continued_position - engine->end_count + 1;
+    int replay = 0;
     if (engine->position && continued_room < reserve) {
+        // Rebuild recurrent state from a bounded suffix of complete exchanges.
+        int first = engine->turns;
+        const int budget = fresh_room - reserve;
+        while (first > 0) {
+            const int length = engine->history_count - engine->starts[first - 1];
+            if (length > budget) break;
+            replay = length;
+            --first;
+        }
+        const int retained = engine->turns - first;
+        const int offset = engine->history_count - replay;
         mini_reset(engine);
+        memmove(engine->history, engine->history + offset, (size_t)replay * sizeof(*prompt));
+        for (int i = 0; i < retained; ++i) engine->starts[i] = engine->starts[first + i] - offset;
+        engine->turns = retained;
+        engine->history_count = replay;
         result.context_reset = true;
     }
 
     result.error = NULL;
     const int previous_position = engine->position;
-    const int prefix_count = previous_position ? previous_answer : user_start;
+    const int prefix_count = previous_position ? previous_answer : user_start + replay;
     memmove(prompt + prefix_count + engine->start_count, prompt + question_start,
             sizeof(*prompt) * (size_t)question_count);
     if (previous_position) {
@@ -642,18 +801,24 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
         memcpy(prompt + engine->pending_answer_count, engine->end, sizeof(*prompt) * (size_t)engine->end_count);
     } else {
         memcpy(prompt, engine->system, sizeof(*prompt) * (size_t)user_start);
+        memcpy(prompt + user_start, engine->history, sizeof(*prompt) * (size_t)replay);
     }
     memcpy(prompt + prefix_count, engine->start, sizeof(*prompt) * (size_t)engine->start_count);
     const int turn_start = prefix_count + engine->start_count + question_count;
     memcpy(prompt + turn_start, engine->turn, sizeof(*prompt) * (size_t)engine->turn_count);
     const int prompt_count = prefix_count + turn_count;
-    const enum PrefillStatus prefill = commit(engine, prompt, prompt_count, cancel);
+    int limit = engine->capacity - engine->position - prompt_count - engine->end_count + 1;
+    if (limit > max_tokens) limit = max_tokens;
+    // Paired verification needs two slots after the first sample.
+    bool use_draft = engine->draft && !sampling && limit >= 3;
+    const double prefill_start = engine->benchmark ? now() : 0;
+    const enum PrefillStatus prefill = commit(engine, prompt, prompt_count, use_draft, cancel);
     if (prefill == PREFILL_FAILED) {
         goto decoding_failed;
     }
     if (prefill == PREFILL_STOPPED) {
         result.status = MINI_STOPPED;
-        if (engine->position != previous_position) {
+        if (replay || engine->position != previous_position) {
             mini_reset(engine);
             result.context_reset = true;
         }
@@ -671,22 +836,20 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
 
     // Keep the prefill state available in case generation produces hidden reasoning.
     llama_synchronize(engine->context);
+    const double prefill_seconds = engine->benchmark ? now() - prefill_start : 0;
     llama_memory_t memory = llama_get_memory(engine->context);
     llama_memory_seq_cp(memory, CHAT_SEQUENCE, GENERATION_SEQUENCE, -1, -1);
     int position = engine->position;
     llama_token input = LLAMA_TOKEN_NULL;
     bool thinking = false;
     bool has_reasoning = false;
-    int limit = engine->capacity - position - engine->end_count + 1;
-    if (limit > max_tokens) {
-        limit = max_tokens;
-    }
     const int think_budget = limit / 2 < THINK_LIMIT ? limit / 2 : THINK_LIMIT;
 
     // One confirmed input, one proposal, and space for the next sampled token.
     // Only the target sampler advances the answer and its penalty history.
     llama_token window[3];
     int width = 0, used = 0, accepted = 0, rounds = 0;
+    int attempts = 0, prior_matches = 0;
     int last_row = (prompt_count - 1) % (int)llama_n_ubatch(engine->context);
     double first_token = 0.0;
     result.status = MINI_LIMIT;
@@ -697,7 +860,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
         }
         int row = -1;
         if (input != LLAMA_TOKEN_NULL) {
-            if (engine->draft && !sampling && used == width && limit - result.stats.tokens >= 2 && !has_reasoning) {
+            if (use_draft && used == width && limit - result.stats.tokens >= 2 && !has_reasoning) {
                 // A rejected proposal never enters the draft cache. Feed the
                 // accepted prefix and the target correction in one call.
                 if (used) window[used] = input;
@@ -710,6 +873,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
                 if (!decode(engine, window, width, GENERATION_SEQUENCE, position, true)) goto decoding_failed;
                 used = 0;
                 if (width == 2) ++rounds;
+                ++attempts;
             }
             if (used < width) {
                 row = used++;
@@ -743,6 +907,15 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
                 if (!llama_memory_seq_rm(memory, GENERATION_SEQUENCE, position, -1)) goto decoding_failed;
                 width = used;
             }
+        }
+        // Include low-confidence skips in the cost. Retry on the next prompt.
+        if (use_draft && attempts == 16 && used == width) {
+            if (accepted - prior_matches < 3) {
+                use_draft = false;
+                if (engine->benchmark) fprintf(stderr, "MTP paused at token %d\n", result.stats.tokens);
+            }
+            attempts = 0;
+            prior_matches = accepted;
         }
         if (sampling) {
             if (token == LLAMA_TOKEN_NULL) {
@@ -787,7 +960,14 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     engine->streaming_position = 0;
     if (used < width && !llama_memory_seq_rm(memory, GENERATION_SEQUENCE, position, -1))
         goto decoding_failed;
-    if (engine->report_draft) fprintf(stderr, "MTP: %d/%d proposals accepted\n", accepted, rounds);
+    if (engine->benchmark) {
+        fprintf(stderr, "Prefill %d tokens in %.3f s (%.2f tok/s)\n", prompt_count,
+                prefill_seconds, prefill_seconds > 0 ? prompt_count / prefill_seconds : 0);
+        if (engine->draft && !sampling) {
+            fprintf(stderr, "MTP: %d/%d proposals accepted\n", accepted, rounds);
+        }
+    }
+    save_turn(engine, prompt + prefix_count, turn_count, answer_count);
     const int decoded_reply = !has_reasoning ? position - engine->position : 0;
 
     if (decoded_reply > 0) {

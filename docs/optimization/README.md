@@ -1,3 +1,207 @@
+# Read-only Q4 cache and adaptive chat memory
+
+On the i7-1195G7 on battery, compare native Release builds with
+Qwen4-35B-A3B UD-IQ3_XXS, automatic threads, q8+q6, NextN, 32,000
+positions, seed 2026 and 48 output tokens. Use “Explique en français
+comment fonctionne le cache de pages de Linux.” and a populated
+`MINI_Q4_CACHE`. Sample Linux smaps_rollup every 250 ms.
+
+| First pair | Copied cache | Mapped cache |
+| --- | ---: | ---: |
+| Q4 preparation | 2.852 s | 1.165 s |
+| Peak sampled anonymous memory | 1,717,820 KiB | 476,400 KiB |
+| Prefill | 5.208 s | 4.799 s |
+| Decode | 9.59 tok/s | 11.59 tok/s |
+
+A reversed pair measured 1,717,664 and 476,416 KiB respectively.
+Exclude its timing because the baseline overlapped another test.
+All four outputs matched byte for byte with 15 of 22 proposals accepted.
+Changing three bytes in the file forced a rebuild in 6.105 s with the
+same reply. Keep the mapping for the reduction in anonymous memory.
+RSS still includes resident file pages. These trials cannot establish
+a decode speedup. Disk caching stays opt-in.
+
+Chat now scales the default 32,000 positions down to 16,384, 8,192
+or 4,096 under memory pressure and skips automatic NextN below 8 GiB.
+See [Linux usage](../linux.md) for thresholds. With a simulated 3 GiB
+available the engine selected 4,096 and initialized one context.
+Forcing NextN and injecting a failure in its second context produced
+a successful ordinary reload. The thresholds remain heuristics pending
+tests on constrained devices. The benchmark keeps its own settings.
+
+The standalone welcome used 16–20 KiB RSS and the editor under 3 MiB.
+In a mapped chat run, anonymous memory after three successive unloads
+was 1,312, 1,360 and 1,412 KiB. No GGUF or Q4 mappings remained.
+
+# Context rollover, quality and optional Q4 reuse
+
+On the i7-1195G7 on battery, use native Release, Qwen4-35B-A3B
+UD-IQ3_XXS and automatic threads. The topology scan counts distinct
+physical cores under affinity and caps workers at eight before quota
+limits. The local eight-logical-CPU Tiger Lake exception still uses five.
+The cap on other CPUs is a heuristic and needs measurements there.
+Keep the grouped 512-token prefill described below.
+
+Compare against the local build with progress reporting and grouped
+prefill. Use 32,000 positions, seed 2026, q8+q6 and NextN on both
+sides, with a 48-token cap and the prompt “Explique en français comment
+fonctionne le cache de pages de Linux.” The previous and updated builds
+generated identical text at 5.90 and 6.23 tok/s. Both accepted 15 of 22
+proposals. Prefill took 7.80 and 8.83 seconds. One pair on battery
+cannot establish a speedup. NextN now stops for the current response if
+fewer than three of 16 attempts match, counting confidence skips.
+The threshold was not triggered in this comparison.
+
+On “Écris un début de roman surréaliste sur une horlogère de Brest qui
+découvre un jardin sous la mer.” with the same settings, the updated
+build ran first and paused NextN at token 41. Decode was 6.01 before
+and 5.49 tok/s after, with the same visible reply. Only the last seven
+tokens saw the fallback. Prefill also varied from 6.76 to 7.89 seconds.
+Keep the fallback for sustained misses as a heuristic. This trial
+verifies the switch and does not demonstrate a throughput improvement.
+
+Conversion took 2.785 seconds without caching, 4.634 seconds on the
+first write and 2.730 seconds on a subsequent hit before context setup.
+Keep disk reuse opt-in via `MINI_Q4_CACHE` because reading and checking
+1.27 GB can cost as much as conversion. The benchmark includes neither
+loading nor cache I/O in decode rates. Overwriting three bytes in
+the cache caused a rebuild (7.328 seconds) followed by a successful
+read (2.717 seconds).
+
+```sh
+python3 tests/bench_quality.py --model "$model"
+python3 tests/check_context.py --model "$model"
+```
+
+With greedy decoding, 32 tokens, no NextN and a reset between French
+questions, original and q8+q6 both scored 5/8 strictly and 7/8 allowing
+JSON fences. Both missed Python slicing and surrounded two valid JSON
+answers with Markdown. Individual strings changed. These narrow checks
+do not establish equivalent general quality. Keep both scores and raw
+outputs for future comparisons.
+
+At 192 positions, ten reply tokens, greedy decoding and NextN, the
+third question triggered a rebuild. The previous policy discarded all
+history. The new one replayed the second exchange and recovered “Lucie”.
+Retain at most 16 complete recent exchanges in a 512-token buffer,
+excluding hidden reasoning. This bounds replay time and adds about
+2 KiB to the loaded engine. Explicit resets still discard everything.
+
+# Terminal progress and cancellation
+
+Use the i7-1195G7 on battery, Release, automatic workers, Qwen4-35B-A3B
+UD-IQ3_XXS, 32,000 positions and seed 2026. Compare against the local
+build that already includes grouped NextN reads.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --tokens 48 \
+  --pack-q4 q8+q6 --mtp --baseline "$previous" --baseline-pack-q4 q8+q6 --baseline-mtp
+```
+
+The standard code, explanation and prose sessions in ABBA order gave
+8.10, 7.85, 7.57 and 6.23 tok/s. Pooling 282 decode intervals per build
+gave 7.04 before and 7.71 after. All transcripts matched. The wide
+variation precludes a speedup claim. Keep the optional per-batch callback
+and stop controls. The benchmark leaves the callback unset and measures
+the shared engine only. A separate pseudo-terminal check exercised the
+progress display, Ctrl+G, a second question, /stop and /status with the
+same model. The standalone welcome executable is unchanged.
+
+# Last push and CPU power settings
+
+The remote main branch and local HEAD both pointed to 208c53a. Extract
+that tree into an empty directory and build Release with GGML_NATIVE=ON.
+The patched llama.cpp sources match the working build. Since 7eedc40,
+the only earlier change affecting inference was the AVX-512 weight
+converter in 194263f. For the last trial, restore pack.cpp from 7eedc40
+in the temporary tree and relink to exclude that converter.
+
+On the i7-1195G7 with 15.4 GiB RAM, use Qwen4-35B-A3B UD-IQ3_XXS,
+five automatic workers, NextN, q8+q6 packing, seed 2026 and a 32,000
+context. Run the standard code, explanation and prose prompts in a
+single conversation per trial, capped at 64 tokens per answer. Pool
+189 decode intervals per session, excluding prompt and startup time.
+Keep the laptop on battery, with the Linux performance setting held
+only during the two indicated processes via powerprofilesctl launch.
+
+| Build in test order | Linux setting | Decode (tok/s) |
+| --- | --- | ---: |
+| Last push 208c53a | Balanced | 7.19 |
+| Last push 208c53a | Performance | 7.15 |
+| Local changes | Performance | 6.99 |
+| Local changes | Balanced | 7.36 |
+| 7eedc40 converter and engine | Balanced | 7.13 |
+
+All five transcripts had the same SHA-256 digest. Keep the current
+engine and leave the Linux setting at its original balanced value.
+Neither rollback recovered 13 tok/s. The earlier prompt tests at
+12:28–12:32 ran while charging according to UPower. It recorded battery
+discharge by 12:47, before the slower tests. The workload and cache
+conditions also differed. A matched run on AC is needed to isolate
+the effect of external power.
+
+# Decode regression check after grouped NextN reads
+
+Compare the saved Release executable from before the prompt changes (A)
+with the updated executable (B). Use Qwen4-35B-A3B UD-IQ3_XXS on the
+i7-1195G7 with 15.4 GiB RAM, automatic workers, 32,000 positions and
+seed 2026. Run code, explanation and prose in one conversation per
+process, leaving the page cache intact.
+
+```sh
+python3 tests/bench_decode.py --model "$model" --session --tokens 96 \
+  --pack-q4 q8+q6 --mtp --baseline "$previous" --baseline-pack-q4 q8+q6 --baseline-mtp
+```
+
+| Session in order | Decode (tok/s) | Process input (MiB) |
+| --- | ---: | ---: |
+| A | 5.97 | 12,215 |
+| B | 6.27 | 10,582 |
+| B | 6.24 | 9,146 |
+| A | 6.34 | 8,618 |
+
+Across 570 decode intervals per build, A averaged 6.15 tok/s and B
+averaged 6.25 tok/s. All four transcripts matched. Keep the prompt
+changes. The paired differences changed direction and reverting did
+not recover 13 tok/s. The laptop was on battery with balance_power,
+CPU frequency samples typically around 1.7–1.9 GHz during generation
+and nearly full swap. These measurements do not separate the effects
+of CPU frequency and disk reads. A mains-powered comparison remains open.
+
+# Prompt processing and NextN preparation
+
+On an i7-1195G7 with 15.4 GiB RAM, use the Release build, automatic
+workers, Qwen4-35B-A3B UD-IQ3_XXS and the following two-turn session.
+Leave the Linux page cache intact. Both replies reached the 24-token cap.
+The first turn processed 845 input tokens and the follow-up processed 21.
+
+```sh
+build/qwen4-35b-on-cpu-bench --model "$model" --pack-q4 q8+q6 --mtp \
+  -c 32000 -s 2026 -n 24 \
+  -p "Résume cette architecture en français. $(head -c 3000 docs/architecture.md)" \
+  -p "Pourquoi ce choix pour la mémoire ?"
+```
+
+Time to first token excludes model loading. Run the first two builds in
+ABBA order, followed by one session each for the last two builds.
+
+| Build | Document (s) | Follow-up (s) | Decode (tok/s, document / follow-up) |
+| --- | --- | --- | --- |
+| Original, 512 rows | 30.51, 31.86 | 0.89, 0.98 | 12.48 / 11.11, 12.26 / 11.53 |
+| 1,024 rows | 29.86, 30.16 | 1.04, 1.03 | 11.06 / 10.67, 11.63 / 11.03 |
+| 512 rows, whole experts below 64 rows, grouped NextN reads | 32.07 | 1.01 | 12.09 / 11.37 |
+| Retained, 512 rows, grouped NextN reads | 30.24 | 0.93 | 12.54 / 11.26 |
+
+Both the larger batch and the higher whole-expert threshold changed the
+seeded follow-up. Keep the 512-row batch and the threshold of eight.
+Read the contiguous unmasked NextN states once per batch to avoid one
+synchronization call per row. Skip draft preparation entirely for grammar
+requests and reply budgets below three tokens, where verification cannot
+run. The retained build matched both original replies byte for byte.
+Its measured prefill rates were 27.94 and 22.52 tok/s. The single session
+does not establish a speedup given run-to-run variation. Other builds
+on the same machine during parts of the trials may have affected timing.
+
 # [Context capacity](context-capacity.md)
 
 On the i7-1195G7 with 15.4 GiB RAM and 2 GiB swap, test Qwen4-35B-A3B

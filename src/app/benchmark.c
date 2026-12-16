@@ -23,6 +23,7 @@ static void usage(FILE *stream, const char *program)
             "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
             "      --pack-q4 MODE    Lossy in-memory weight conversion (q8 or q8+q6)\n"
             "      --mtp             Verify one NextN proposal per round\n"
+            "      --framed          End each response with ASCII RS\n"
             "      --reset-between   Clear conversation state between prompts\n"
             "      --grammar GBNF    Use a GBNF grammar with a root rule for each reply\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
@@ -87,8 +88,8 @@ int main(int argc, char **argv)
     int report_interval = 0;
     const char *grammar = NULL;
     const char *pack = NULL;
-    bool mtp = false, reset_between = false;
-    enum { REPORT_EVERY = 256, GRAMMAR, PACK, MTP, RESET_BETWEEN };
+    bool mtp = false, reset_between = false, framed = false;
+    enum { REPORT_EVERY = 256, GRAMMAR, PACK, MTP, RESET_BETWEEN, FRAMED };
     const struct option flags[] = {
         { "model", required_argument, NULL, 'm' },
         { "threads", required_argument, NULL, 't' },
@@ -100,6 +101,7 @@ int main(int argc, char **argv)
         { "pack-q4", required_argument, NULL, PACK },
         { "mtp", no_argument, NULL, MTP },
         { "reset-between", no_argument, NULL, RESET_BETWEEN },
+        { "framed", no_argument, NULL, FRAMED },
         { "grammar", required_argument, NULL, GRAMMAR },
         { "report-every", required_argument, NULL, REPORT_EVERY },
         { "help", no_argument, NULL, 'h' },
@@ -134,6 +136,7 @@ int main(int argc, char **argv)
             break;
         case MTP: mtp = true; break;
         case RESET_BETWEEN: reset_between = true; break;
+        case FRAMED: framed = true; break;
         case GRAMMAR: grammar = optarg; break;
         case REPORT_EVERY:
             if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
@@ -178,6 +181,7 @@ int main(int argc, char **argv)
         const MiniResult result = grammar ?
             mini_generate_grammar(engine, questions[turn], grammar, 0, false, &cancel, output, &report) :
             mini_generate(engine, questions[turn], &cancel, output, &report);
+        if (framed) putchar(30);
         mini_report_stats(result.stats, mini_status(engine));
         if (result.context_reset && turn > 0) {
             fputs("Conversation context reset.\n", stderr);
